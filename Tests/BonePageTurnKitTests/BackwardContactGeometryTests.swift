@@ -50,21 +50,24 @@ final class BackwardContactGeometryTests: XCTestCase {
             let input = try XCTUnwrap(seed.moved(to: point(200, 422, axis: axis)))
             let target = try XCTUnwrap(input.foldingPresentation(direction: .previous, size: size, spread: false))
             for fps in [60.0, 120.0] {
-                var follower = PaperCornerDragFollower()
+                var follower = PaperCornerDragFollower(direction: .previous)
                 follower.update(initial, followsTouch: false); follower.update(target, followsTouch: true)
                 XCTAssertEqual(follower.current, initial, "新触点不能立即跳成半张已展开页")
                 var last = initial.gripPosition
                 var intermediate = 0
-                for _ in 0..<Int(fps * 0.25) {
+                let timeLimit = axis == .horizontal ? 0.62 : 0.25
+                let maximumStep = axis == .horizontal ? size.width * 12 / fps + 1e-6 : 180
+                for _ in 0..<Int(fps * timeLimit) {
                     follower.advance(elapsed: 1 / fps)
                     let shown = try XCTUnwrap(follower.current)
                     if shown != initial && shown != target { intermediate += 1 }
-                    XCTAssertLessThan(hypot(shown.gripPosition.x - last.x, shown.gripPosition.y - last.y), 180)
+                    XCTAssertLessThanOrEqual(hypot(shown.gripPosition.x - last.x, shown.gripPosition.y - last.y), maximumStep)
                     let reported = try XCTUnwrap(shown.interactivePresentation(direction: .previous, size: size, spread: false))
                     let roundTrip = try XCTUnwrap(reported.foldingPresentation(direction: .previous, size: size, spread: false))
                     XCTAssertEqual(roundTrip.gripPosition.x, shown.gripPosition.x, accuracy: 1e-6)
                     XCTAssertEqual(roundTrip.gripPosition.y, shown.gripPosition.y, accuracy: 1e-6)
                     last = shown.gripPosition
+                    if follower.isSettled { break }
                 }
                 XCTAssertGreaterThan(intermediate, 3); XCTAssertTrue(follower.isSettled)
                 XCTAssertEqual(follower.current, target)

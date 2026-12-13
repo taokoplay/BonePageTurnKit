@@ -131,9 +131,18 @@ final class PaperTurnContainerTests: XCTestCase {
                         finishAnimation(reader)
                         guard case .willBegin(let transaction) = events.first else { return XCTFail("缺少事务开始") }
                         let expected: [PageTransitionEvent] = completed
-                            ? [.willBegin(transaction), .didCommit(transaction), .didSettle(transaction, completed: true)]
+                            ? [.willBegin(transaction), .didResolve(transaction), .didCommit(transaction),
+                               .didSettle(transaction, completed: true)]
                             : [.willBegin(transaction), .didSettle(transaction, completed: false)]
-                        XCTAssertEqual(events, expected)
+                        if completed {
+                            XCTAssertEqual(events, expected)
+                        } else {
+                            // 取消可能发生在翻定之前或之后（失效、挂起），翻定至多一次，且绝不能提交。
+                            let resolves = events.filter { if case .didResolve = $0 { return true } else { return false } }
+                            XCTAssertLessThanOrEqual(resolves.count, 1)
+                            XCTAssertEqual(events.count, 2 + resolves.count)
+                            XCTAssertEqual(events.last, .didSettle(transaction, completed: false))
+                        }
                         XCTAssertTrue(reader.currentPage.controller === (completed ? target.controller : old))
                         XCTAssertFalse(reader.currentPage.controller.view.isHidden)
                         XCTAssertEqual(reader.children.count, 1)

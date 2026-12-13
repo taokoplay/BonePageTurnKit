@@ -120,6 +120,181 @@ final class FlatEdgeTurnTests: XCTestCase {
         }
     }
 
+    func testForwardFlickSettlesAtRegularSpeedAfterRelease() throws {
+        for refreshRate in [60, 120] {
+            let reader = try reader()
+            defer { reader.invalidate() }
+            let bounds = reader.view.bounds
+            let pan = PanSample()
+            pan.origin = CGPoint(x: bounds.maxX - 24, y: bounds.midY)
+            pan.sampleVelocity = CGPoint(x: -10_000, y: 0)
+            send(pan, to: reader, state: .began, translation: CGPoint(x: -6, y: 0))
+            send(pan, to: reader, state: .ended, translation: CGPoint(x: -18, y: 0))
+
+            let step = 1.0 / Double(refreshRate)
+            for _ in 0..<(refreshRate / 2) where reader.isTransitioning {
+                reader.advancePaperAnimation(elapsed: step)
+            }
+            XCTAssertFalse(reader.isTransitioning, "半秒内按原来的松手时序完成正翻")
+            XCTAssertEqual(reader.currentPage.identity.unitID, "7")
+        }
+    }
+
+    func testSingleCurlPanPreservesEarlierReleaseAndUsesItsOwnTouch() throws {
+        for completed in [true, false] {
+            for direction in [PageTurnDirection.next, .previous] {
+                let reader = try reader()
+                defer { reader.invalidate() }
+                reader.handsOverActiveTransitionOnNewIntent = true
+                var events: [PageTransitionEvent] = []
+                reader.onTransition = { events.append($0) }
+
+                let first = PanSample()
+                first.origin = CGPoint(x: 300, y: 430)
+                first.sampleVelocity = CGPoint(x: -900, y: 0)
+                send(first, to: reader, state: .began, translation: CGPoint(x: -12, y: 0))
+                let oldPaper = try XCTUnwrap(reader.activePaperView)
+                first.sampleVelocity.x = completed ? -900 : 900
+                send(first, to: reader, state: .ended, translation: CGPoint(x: -85, y: 0))
+                let firstPose = oldPaper.cornerDrag
+                XCTAssertEqual(reader.currentPage.identity.unitID, "6")
+                let oldTransition = try XCTUnwrap(events.compactMap { event -> PageTransition? in
+                    if case let .willBegin(transition) = event { return transition }
+                    return nil
+                }.first)
+
+                let second = PanSample()
+                let sign: CGFloat = direction == .next ? -1 : 1
+                second.origin = CGPoint(x: sign < 0 ? 280 : 40, y: 170)
+                second.sampleVelocity = CGPoint(x: sign * 900, y: 0)
+                send(second, to: reader, state: .began, translation: CGPoint(x: sign * 12, y: 0))
+
+                let overlaps = completed && direction == .next
+                let startPage = completed ? 7 : 6
+                XCTAssertEqual(oldPaper.cornerDrag, firstPose)
+                XCTAssertTrue(oldPaper.superview === reader.view)
+                XCTAssertTrue(oldPaper.hasResources)
+                XCTAssertEqual(reader.ghostReleaseCount, overlaps ? 1 : 0)
+                send(second, to: reader, state: .changed, translation: CGPoint(x: sign * 110, y: 0))
+                if !overlaps {
+                    XCTAssertEqual(reader.activeTransitionID, oldTransition.id)
+                    XCTAssertEqual(reader.currentPage.identity.unitID, "6")
+                    for _ in 0..<60 where reader.activeTransitionID == oldTransition.id {
+                        reader.advancePaperAnimation(elapsed: 1.0 / 60)
+                    }
+                    XCTAssertNil(oldPaper.superview)
+                }
+                XCTAssertEqual(reader.currentPage.identity.unitID, String(startPage))
+                let newPaper = try XCTUnwrap(reader.activePaperView)
+                XCTAssertTrue(newPaper !== oldPaper)
+                guard case let .willBegin(newTransition)? = events.last else {
+                    XCTFail("第二笔拖动已开始独立事务")
+                    continue
+                }
+                XCTAssertEqual(newTransition.from.unitID, String(startPage))
+                XCTAssertEqual(newTransition.direction, direction)
+                var expected: [PageTransitionEvent] = [.willBegin(oldTransition)]
+                if completed { expected += [.didResolve(oldTransition), .didCommit(oldTransition)] }
+                expected += [.didSettle(oldTransition, completed: completed), .willBegin(newTransition)]
+                XCTAssertEqual(events, expected)
+
+                let drag = try XCTUnwrap(newPaper.cornerDrag)
+                XCTAssertEqual(drag.origin, second.origin)
+                XCTAssertEqual(drag.gripPosition, CGPoint(x: second.origin.x + sign * 110, y: second.origin.y))
+                send(second, to: reader, state: .ended, translation: CGPoint(x: sign * 110, y: 0))
+                for _ in 0..<60 {
+                    reader.advanceGhostReleases(elapsed: 1.0 / 60)
+                    reader.advancePaperAnimation(elapsed: 1.0 / 60)
+                }
+                XCTAssertEqual(reader.ghostReleaseCount, 0)
+                XCTAssertEqual(reader.currentPage.identity.unitID, String(startPage + (direction == .next ? 1 : -1)))
+                XCTAssertEqual(events, expected + [.didResolve(newTransition), .didCommit(newTransition),
+                                                    .didSettle(newTransition, completed: true)])
+            }
+        }
+    }
+
+    func testNewPanKeepsTwoEarlierTapReleasesPlaying() throws {
+        let reader = try reader()
+        defer { reader.invalidate() }
+        reader.handsOverActiveTransitionOnNewIntent = true
+        XCTAssertTrue(try reader.turn(.next))
+        let firstPaper = try XCTUnwrap(reader.activePaperView)
+        XCTAssertTrue(try reader.turn(.next))
+        let secondPaper = try XCTUnwrap(reader.activePaperView)
+        XCTAssertEqual(reader.ghostReleaseCount, 1)
+
+        let pan = PanSample()
+        pan.origin = CGPoint(x: 300, y: 230)
+        pan.sampleVelocity = CGPoint(x: -900, y: 0)
+        send(pan, to: reader, state: .began, translation: CGPoint(x: -12, y: 0))
+        XCTAssertEqual(reader.currentPage.identity.unitID, "8")
+        XCTAssertEqual(reader.ghostReleaseCount, 2)
+        XCTAssertTrue(firstPaper.superview === reader.view)
+        XCTAssertTrue(secondPaper.superview === reader.view)
+        XCTAssertEqual(reader.view.subviews.filter { $0 is PaperTransitionView }.count, 3)
+        send(pan, to: reader, state: .cancelled, translation: CGPoint(x: -12, y: 0))
+        XCTAssertEqual(reader.ghostReleaseCount, 2)
+        reader.advanceGhostReleases(elapsed: 0.04)
+        XCTAssertGreaterThan(firstPaper.progress, 0)
+        XCTAssertGreaterThan(secondPaper.progress, 0)
+        for _ in 0..<60 { reader.advanceGhostReleases(elapsed: 1.0 / 60) }
+        XCTAssertEqual(reader.ghostReleaseCount, 0)
+        XCTAssertEqual(reader.currentPage.identity.unitID, "8")
+    }
+
+    func testRetainedPanFollowsExactlyTheStandaloneReleaseInBothDirections() throws {
+        for direction in [PageTurnDirection.next, .previous] {
+            let standalone = try reader()
+            let chained = try reader()
+            defer { standalone.invalidate(); chained.invalidate() }
+            chained.handsOverActiveTransitionOnNewIntent = true
+            let sign: CGFloat = direction == .next ? -1 : 1
+            let first = PanSample()
+            first.origin = CGPoint(x: sign < 0 ? 300 : 20, y: 400)
+            first.sampleVelocity = CGPoint(x: sign * 900, y: -40)
+            for reader in [standalone, chained] {
+                send(first, to: reader, state: .began, translation: CGPoint(x: sign * 12, y: -2))
+                send(first, to: reader, state: .ended, translation: CGPoint(x: sign * 85, y: -27))
+                reader.advancePaperAnimation(elapsed: 0.05)
+            }
+            let reference = try XCTUnwrap(standalone.activePaperView)
+            let retained = try XCTUnwrap(chained.activePaperView)
+            send(first, to: chained, state: .began, translation: CGPoint(x: sign * 12, y: -2))
+            XCTAssertEqual(chained.ghostReleaseCount, 1)
+            for _ in 0..<60 {
+                XCTAssertEqual(retained.progress, reference.progress, accuracy: 1e-8)
+                XCTAssertEqual(retained.cornerDrag, reference.cornerDrag)
+                XCTAssertEqual(retained.superview != nil, reference.superview != nil)
+                standalone.advancePaperAnimation(elapsed: 1.0 / 60)
+                chained.advanceGhostReleases(elapsed: 1.0 / 60)
+            }
+            XCTAssertEqual(chained.ghostReleaseCount, 0)
+        }
+    }
+
+    func testQueuedReverseKeepsReleaseDecisionWhenFingerIsAlreadyUp() throws {
+        let reader = try reader()
+        defer { reader.invalidate() }
+        reader.handsOverActiveTransitionOnNewIntent = true
+        var commits: [String] = []
+        reader.onTransition = { if case let .didCommit(turn) = $0 { commits.append(turn.to.unitID) } }
+        XCTAssertTrue(try reader.turn(.next))
+        let firstPaper = try XCTUnwrap(reader.activePaperView)
+        let reverse = PanSample()
+        reverse.origin = CGPoint(x: 20, y: 320)
+        reverse.sampleVelocity = CGPoint(x: 900, y: 0)
+        send(reverse, to: reader, state: .began, translation: CGPoint(x: 12, y: 0))
+        reverse.sampleVelocity = CGPoint(x: -900, y: 0)
+        send(reverse, to: reader, state: .ended, translation: CGPoint(x: 9, y: 0))
+        XCTAssertTrue(reader.activePaperView === firstPaper)
+        XCTAssertEqual(firstPaper.progress, 0)
+        for _ in 0..<120 { reader.advancePaperAnimation(elapsed: 1.0 / 60) }
+        XCTAssertEqual(commits, ["7"])
+        XCTAssertEqual(reader.currentPage.identity.unitID, "7")
+        XCTAssertFalse(reader.isTransitioning)
+    }
+
     func testHorizontalPanUsesFingerDirectionEvenAtOppositeBottomCorner() throws {
         for sign: CGFloat in [-1, 1] {
             let reader = try reader(); defer { reader.invalidate() }
@@ -133,22 +308,31 @@ final class FlatEdgeTurnTests: XCTestCase {
         }
     }
 
-    func testNativeBottomDiagonalPanStillUsesCorner() throws {
-        for sign: CGFloat in [-1, 1] {
+    func testNativeBottomDiagonalPanFollowsTouchInBothDirections() throws {
+        for direction in [PageTurnDirection.next, .previous] {
             let reader = try reader(); defer { reader.invalidate() }
+            let sign: CGFloat = direction == .next ? -1 : 1
             let pan = PanSample()
-            pan.origin = CGPoint(x: sign < 0 ? 300 : 20, y: 474)
+            pan.origin = CGPoint(x: sign < 0 ? 300 : 20, y: 440)
             pan.sampleVelocity = CGPoint(x: sign * 600, y: -600)
             send(pan, to: reader, state: .began, translation: CGPoint(x: sign * 12, y: -12))
-            send(pan, to: reader, state: .changed, translation: CGPoint(x: sign * 90, y: -90))
-            let input = try XCTUnwrap(reader.activePaperView?.cornerDrag)
-            XCTAssertFalse(input.prefersFlatTurn)
-            XCTAssertEqual(input.gripOrigin.y, 480, accuracy: 1e-6)
-            let folded = try XCTUnwrap(input.foldingPresentation(direction: sign < 0 ? .next : .previous,
-                size: input.canvasSize, spread: false))
-            XCTAssertTrue(PaperCornerCurlGeometry.patches(for: folded, stripCount: 64).contains {
-                abs($0.transform.b) > 0.01 || abs($0.transform.c) > 0.01
-            })
+            var slopes: [CGFloat] = []
+            for cross: CGFloat in [-36, 36] {
+                let translation = CGPoint(x: sign * 110, y: cross)
+                send(pan, to: reader, state: .changed, translation: translation)
+                let input = try XCTUnwrap(reader.activePaperView?.cornerDrag)
+                XCTAssertFalse(input.prefersFlatTurn)
+                XCTAssertEqual(input.gripOrigin.y, pan.origin.y, accuracy: 1e-6)
+                XCTAssertEqual(input.gripPosition.x, pan.origin.x + translation.x, accuracy: 1e-6)
+                XCTAssertEqual(input.gripPosition.y, pan.origin.y + translation.y, accuracy: 1e-6)
+                let folded = try XCTUnwrap(input.foldingPresentation(direction: direction,
+                    size: input.canvasSize, spread: false))
+                let patches = PaperCornerCurlGeometry.patches(for: folded, stripCount: 64)
+                let back = try XCTUnwrap(patches.last { $0.back })
+                slopes.append(back.transform.b)
+                XCTAssertTrue(patches.contains { $0.depth > 0 }, "斜拖保留圆柱卷曲")
+            }
+            XCTAssertLessThan(slopes[0] * slopes[1], 0, "折痕随手指上下转向")
         }
     }
 
@@ -168,7 +352,7 @@ final class FlatEdgeTurnTests: XCTestCase {
             let reader = try reader(); defer { reader.invalidate() }
             let sign: CGFloat = direction == .next ? -1 : 1
             let pan = PanSample()
-            pan.origin = CGPoint(x: sign < 0 ? 300 : 20, y: 474)
+            pan.origin = CGPoint(x: sign < 0 ? 300 : 20, y: 440)
             pan.sampleVelocity = CGPoint(x: sign * 900, y: 0)
             send(pan, to: reader, state: .began, translation: CGPoint(x: sign * 12, y: 0))
             let initial = try XCTUnwrap(reader.activePaperView?.cornerDrag)
@@ -225,8 +409,7 @@ final class FlatEdgeTurnTests: XCTestCase {
         send(pan, to: reader, state: .changed, translation: CGPoint(x: 180, y: 18))
         let input = try XCTUnwrap(reader.activePaperView?.cornerDrag)
         XCTAssertFalse(input.prefersFlatTurn)
-        XCTAssertEqual(input.gripPosition.y, 258, accuracy: 1e-6,
-                       "浅角度的有意斜拖也不能永久被压成水平")
+        XCTAssertEqual(input.gripPosition.y, 258, accuracy: 1e-6)
     }
 
     func testDisplayedPreviousPaperFollowsAngleRetargeting() async throws {
@@ -237,24 +420,25 @@ final class FlatEdgeTurnTests: XCTestCase {
         window.rootViewController = reader; window.makeKeyAndVisible()
         defer { reader.invalidate(); window.isHidden = true; window.rootViewController = nil }
         let pan = PanSample()
-        pan.origin = CGPoint(x: 20, y: 240)
+        pan.origin = CGPoint(x: 20, y: 440)
         pan.sampleVelocity = CGPoint(x: 900, y: 0)
         send(pan, to: reader, state: .began, translation: CGPoint(x: 12, y: 0))
         let paper = try XCTUnwrap(reader.activePaperView)
         var slopes: [CGFloat] = []
-        for cross: CGFloat in [-40, 40] {
+        for cross: CGFloat in [-36, 36] {
             let before = paper.submittedCornerDrag
             send(pan, to: reader, state: .changed, translation: CGPoint(x: 140, y: cross))
             XCTAssertEqual(paper.submittedCornerDrag, before, "转向不应瞬移已经提交的纸面")
+            let target = CGPoint(x: pan.origin.x + 140, y: pan.origin.y + cross)
             for _ in 0..<150 {
                 if let shown = paper.submittedCornerDrag,
-                   abs(shown.gripPosition.y - (240 + cross)) < 0.1,
-                   abs(shown.gripPosition.x - 160) < 0.1 { break }
+                   abs(shown.gripPosition.y - target.y) < 0.1,
+                   abs(shown.gripPosition.x - target.x) < 0.1 { break }
                 try await Task.sleep(nanoseconds: 10_000_000)
             }
             let shown = try XCTUnwrap(paper.submittedCornerDrag)
-            XCTAssertEqual(shown.gripPosition.x, 160, accuracy: 0.1)
-            XCTAssertEqual(shown.gripPosition.y, 240 + cross, accuracy: 0.1)
+            XCTAssertEqual(shown.gripPosition.x, target.x, accuracy: 0.1)
+            XCTAssertEqual(shown.gripPosition.y, target.y, accuracy: 0.1)
             let folded = try XCTUnwrap(shown.foldingPresentation(direction: .previous,
                 size: shown.canvasSize, spread: false))
             let back = try XCTUnwrap(PaperCornerCurlGeometry.patches(for: folded, stripCount: 64).last { $0.back })

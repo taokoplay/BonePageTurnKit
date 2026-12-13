@@ -79,9 +79,18 @@ final class SlideTransitionTests: XCTestCase {
         XCTAssertEqual(transaction.to, to)
         XCTAssertEqual(transaction.direction, direction)
         let expected: [PageTransitionEvent] = completed
-            ? [.willBegin(transaction), .didCommit(transaction), .didSettle(transaction, completed: true)]
+            ? [.willBegin(transaction), .didResolve(transaction), .didCommit(transaction),
+               .didSettle(transaction, completed: true)]
             : [.willBegin(transaction), .didSettle(transaction, completed: false)]
-        XCTAssertEqual(events, expected, "同一事务只能提交、收尾各一次")
+        if completed {
+            XCTAssertEqual(events, expected, "成功的一笔只能翻定、提交、收尾各一次")
+        } else {
+            // 取消可能发生在翻定之前或之后（失效、挂起），翻定至多一次，且绝不能提交。
+            let resolves = events.filter { if case .didResolve = $0 { return true } else { return false } }
+            XCTAssertLessThanOrEqual(resolves.count, 1, "取消至多翻定一次")
+            XCTAssertEqual(events.count, 2 + resolves.count, "取消只有开始、可选翻定与落定")
+            XCTAssertEqual(events.last, .didSettle(transaction, completed: false))
+        }
     }
 
     /// - Parameters: view: 实际页面层级；name: 附件名称。截图仅用于人工观察，不作为通过条件。
@@ -282,11 +291,11 @@ final class SlideTransitionTests: XCTestCase {
             XCTAssertEqual((reader.currentPage.controller.view as? UILabel)?.text, "真实页面 \(index)")
             XCTAssertEqual(reader.children.count, 1)
             XCTAssertNil(original.controller.parent)
-            assertSettlement(Array(events.suffix(3)), from: original.identity, to: identity(index),
+            assertSettlement(Array(events.suffix(4)), from: original.identity, to: identity(index),
                              direction: .next, completed: true)
         }
         XCTAssertEqual(requested, Array(1...12))
-        XCTAssertEqual(events.count, 36)
+        XCTAssertEqual(events.count, 48)
     }
 
     /// 尺寸变化取消半程事务，恢复原页后可以按新视口继续翻页。

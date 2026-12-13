@@ -88,11 +88,14 @@ final class RapidCurlChainingTests: XCTestCase {
     /// - Parameter reader: 已松手容器。
     /// - Returns: 无返回值，过期额外 tick 也不能重复提交。
     private func finish(_ reader: PagedReaderViewController) {
-        for _ in 0..<60 { reader.advancePaperAnimation(elapsed: 0.1) }
+        for _ in 0..<60 {
+            reader.advanceGhostReleases(elapsed: 0.1)
+            reader.advancePaperAnimation(elapsed: 0.1)
+        }
     }
 
     /// - Parameter events: 实际事件。
-    /// - Returns: 每个事务的一次开始、可选提交和一次落定必须紧邻且唯一。
+    /// - Returns: 每个事务的一次开始、可选确定与提交、一次落定必须紧邻且唯一。
     private func assertTerminals(_ events: [PageTransitionEvent], results: [Bool],
                                  file: StaticString = #filePath, line: UInt = #line) {
         var offset = 0
@@ -100,17 +103,29 @@ final class RapidCurlChainingTests: XCTestCase {
             guard offset < events.count, case .willBegin(let transition) = events[offset] else {
                 return XCTFail("缺少独立事务开始", file: file, line: line)
             }
-            let expected: [PageTransitionEvent] = completed
-                ? [.willBegin(transition), .didCommit(transition), .didSettle(transition, completed: true)]
-                : [.willBegin(transition), .didSettle(transition, completed: false)]
-            XCTAssertEqual(Array(events.dropFirst(offset).prefix(expected.count)), expected, file: file, line: line)
-            offset += expected.count
+            if completed {
+                let expected: [PageTransitionEvent] = [.willBegin(transition), .didResolve(transition),
+                                                       .didCommit(transition),
+                                                       .didSettle(transition, completed: true)]
+                XCTAssertEqual(Array(events.dropFirst(offset).prefix(expected.count)), expected,
+                               file: file, line: line)
+                offset += expected.count
+            } else {
+                // 取消可能发生在翻定之前或之后（失效、挂起），但绝不能提交。
+                var cursor = offset + 1
+                if cursor < events.count, case .didResolve = events[cursor] { cursor += 1 }
+                guard cursor < events.count, case .didSettle(let settled, false) = events[cursor],
+                      settled.id == transition.id else {
+                    return XCTFail("取消必须以同一事务的落定收尾", file: file, line: line)
+                }
+                offset = cursor + 1
+            }
         }
         XCTAssertEqual(offset, events.count, file: file, line: line)
     }
 
-    /// 无参数；不推进一帧收尾就开始下一次触点翻页，两轴、单双页、RTL、反向与取消结果均正确。无返回值。
-    func testNewPointTurnTakesOverUnadvancedSettlement() throws {
+    /// 低层触点请求在同向单页情况下保留旧动画，冲突请求以交互占用返回。
+    func testPointTurnOverlapsOnlyACompatibleRelease() throws {
         for axis in [PageTurnAxis.horizontal, .vertical] {
             for layout in [ReaderPageLayout.single, .spread] {
                 for order in [ReaderReadingOrder.leftToRight, .rightToLeft] {
@@ -129,12 +144,22 @@ final class RapidCurlChainingTests: XCTestCase {
                             XCTAssertTrue(reader.isTransitioning); XCTAssertEqual(reader.currentPage.identity.unitID, "2")
                             let direction: PageTurnDirection = reverse ? .previous : .next
                             let (nextA, nextB) = points(reader, axis: axis, order: order, direction: direction)
+                            let overlaps = completed && !reverse && layout == .single
+                            if !overlaps {
+                                XCTAssertThrowsError(try reader.beginInteractiveTurn(direction, at: nextA)) {
+                                    XCTAssertEqual($0 as? PageTurnError, .interactionInProgress)
+                                }
+                                XCTAssertTrue(oldPaper.hasResources)
+                                XCTAssertTrue(reader.activePaperView === oldPaper)
+                                finish(reader)
+                            }
                             XCTAssertTrue(try reader.beginInteractiveTurn(direction, at: nextA))
                             XCTAssertEqual(reader.currentPage.identity.unitID, completed ? "3" : "2")
                             XCTAssertEqual(requested, [2, completed ? 3 : 2])
-                            XCTAssertFalse(oldPaper.hasResources); XCTAssertNil(oldPaper.superview)
+                            XCTAssertEqual(oldPaper.hasResources, overlaps)
+                            XCTAssertEqual(oldPaper.superview != nil, overlaps)
                             XCTAssertTrue(reader.activePaperView !== oldPaper); XCTAssertEqual(reader.children.count, 2)
-                            XCTAssertEqual(events.count, completed ? 4 : 3)
+                            XCTAssertEqual(events.count, completed ? 5 : 3)
                             reader.updateInteractiveTurn(to: nextB); reader.endInteractiveTurn(velocity: 900)
                             finish(reader)
                             XCTAssertEqual(reader.currentPage.identity.unitID, String((completed ? 3 : 2) + (reverse ? -1 : 1)))
@@ -158,6 +183,7 @@ final class RapidCurlChainingTests: XCTestCase {
             for direction in [PageTurnDirection.next, .next, .next, .previous, .previous] {
                 if input == 0 { XCTAssertTrue(try reader.turn(direction)) }
                 else if input == 1 {
+                    if reader.isTransitioning { finish(reader) }
                     XCTAssertTrue(try reader.beginInteractiveTurn(direction)); reader.updateInteractiveTurn(displacement: 160)
                     reader.endInteractiveTurn(velocity: 900)
                 } else {
@@ -233,7 +259,7 @@ final class RapidCurlChainingTests: XCTestCase {
                     catch { XCTAssertEqual(error as? PageTurnError, .interactionInProgress) }
                 case .didSettle:
                     if invalidates { reader.invalidate() } else { reader.setSuspended(true, reason: "落定暂停") }
-                case .willBegin: break
+                case .willBegin, .didResolve: break
                 }
             }
             XCTAssertTrue(try reader.turn(.next)); XCTAssertTrue(try reader.turn(.next))
@@ -282,7 +308,8 @@ final class RapidCurlChainingTests: XCTestCase {
             let callback = { [weak reader] in
                 guard let reader else { return }
                 do {
-                    let accepted = try reader.beginInteractiveTurn(.next); XCTAssertTrue(accepted)
+                    let accepted = try reader.beginInteractiveTurn(.next, at: CGPoint(x: 300, y: 240))
+                    XCTAssertTrue(accepted)
                     reader.updateInteractiveTurn(displacement: 160); reader.endInteractiveTurn(velocity: 900)
                     if let paper = reader.activePaperView { expectedFrame = frameData(paper) }
                 } catch { XCTFail("末帧回调应能衔接下一页：\(error)") }
@@ -326,7 +353,7 @@ final class RapidCurlChainingTests: XCTestCase {
                     XCTAssertTrue(firstPaper.hasResources)
                     XCTAssertEqual(reader.currentPage.identity.unitID, "2")
                     XCTAssertEqual(queried, [2], "后续页面应在上一页完整落定后才查询")
-                    XCTAssertEqual(events.count, 1, "连点期间不能提前交付终态")
+                    XCTAssertEqual(events.count, 2, "连点期间只交付开始与翻定，不能提前交付终态")
                 }
                 for _ in 0..<20 { reader.advancePaperAnimation(elapsed: 0.1) }
                 XCTAssertEqual(reader.currentPage.identity.unitID, "3")
@@ -375,18 +402,25 @@ final class RapidCurlChainingTests: XCTestCase {
         }
     }
 
-    /// 无参数；真实拖动可接管当前收尾，并取消积压轻点，避免松手后继续执行过时点击。无返回值。
-    func testNewDragTakesOwnershipAndDropsQueuedClicks() throws {
+    /// 已接受的点击依序播放。低层冲突手势被拒绝后，回调和页码保持完整顺序。
+    func testBusyDragKeepsQueuedClicksAndPriorRelease() throws {
         let reader = try reader(); defer { reader.invalidate() }
         var queried: [Int] = []; var events: [PageTransitionEvent] = []
         supply(reader, requests: { index, _ in queried.append(index) }); reader.onTransition = { events.append($0) }
         XCTAssertTrue(try reader.turn(.next)); XCTAssertTrue(try reader.turn(.next))
         let (a, b) = points(reader, direction: .previous)
+        XCTAssertThrowsError(try reader.beginInteractiveTurn(.previous, at: a)) {
+            XCTAssertEqual($0 as? PageTurnError, .interactionInProgress)
+        }
+        XCTAssertEqual(queried, [2])
+        finish(reader)
         XCTAssertTrue(try reader.beginInteractiveTurn(.previous, at: a))
-        XCTAssertEqual(queried, [2, 3])
-        reader.updateInteractiveTurn(to: b); reader.endInteractiveTurn(velocity: 900); finish(reader)
-        XCTAssertEqual(reader.currentPage.identity.unitID, "2"); XCTAssertEqual(queried, [2, 3])
-        assertTerminals(events, results: [true, true])
+        reader.updateInteractiveTurn(to: b)
+        reader.endInteractiveTurn(velocity: 900)
+        finish(reader)
+        XCTAssertEqual(reader.currentPage.identity.unitID, "3")
+        XCTAssertEqual(queried, [2, 3, 4])
+        assertTerminals(events, results: [true, true, true])
     }
 
     /// 无参数；积压有固定上限，超过上限明确返回不接受，不能强制跳完当前动画或提前查询更多页面。无返回值。

@@ -96,6 +96,8 @@ final class PaperSmoothnessRegressionTests: XCTestCase {
     func testAppearanceChangeRejectsSnapshotAndTextureCache() throws {
         let reader = try reader(); defer { reader.invalidate() }
         reader.usesDisplayLinkForPaperAnimation = false
+        // 本用例验证「翻页时抓取」这条路径的缓存拒绝；空闲预取会在翻页前按新外观重抓，关掉以保持计数含义。
+        reader.prefetchNeighborSnapshots = false
         let window = UIWindow(frame: reader.view.bounds)
         window.rootViewController = reader; window.makeKeyAndVisible()
         defer { window.isHidden = true; window.rootViewController = nil }

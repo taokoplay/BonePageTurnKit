@@ -191,6 +191,23 @@ final class ExtendedPaperRenderingTests: XCTestCase {
         }
     }
 
+    func testScalarCurlBacksideTextChangesMidTurnOnly() throws {
+        let current = spread(target: false, axis: .horizontal)
+        let target = spread(target: true, axis: .horizontal)
+        let off = try PaperTransitionView(currentView: current, targetView: target, effect: .curl,
+            direction: .next, spine: .minimum, options: .standard)
+        let on = try PaperTransitionView(currentView: current, targetView: target, effect: .curl,
+            direction: .next, spine: .minimum, options: .init(showsCurlBacksideText: true))
+        for progress: CGFloat in [0, 0.7, 1] {
+            off.update(progress: progress)
+            on.update(progress: progress)
+            let baseline = try XCTUnwrap(render(off).pngData())
+            let enabled = try XCTUnwrap(render(on).pngData())
+            if progress == 0.7 { XCTAssertNotEqual(baseline, enabled) }
+            else { XCTAssertEqual(baseline, enabled) }
+        }
+    }
+
     /// 无参数；纵向平面文字保持原像素采样，条带接缝不得透出蓝色底页或漏画阴影。无返回值。
     func testVerticalFlatTextAndStripSeamsKeepOriginalSampling() throws {
         for spine in [PageSpinePlacement.minimum, .maximum] {

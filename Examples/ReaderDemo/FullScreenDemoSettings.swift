@@ -62,6 +62,11 @@ struct FullScreenDemoSettings: Codable, Equatable {
     /// iPhone 18、iPhone Duo 折叠屏、iPad 及未来机型自动覆盖，不做设备型号表。
     var paperPixels: Int = DemoSnapshotBudget.recommended
     var paperStrips: Int = 128
+    private var paperBackText: Bool?
+    var showsCurlBacksideText: Bool {
+        get { paperBackText ?? false }
+        set { paperBackText = newValue ? true : nil }
+    }
     var coverCorner: Double = 36
     var shadowOpacity: Double = 0.32
     var shadowRadius: Double = 24
@@ -317,9 +322,10 @@ private extension FullScreenDemoSettings {
     func checkedConfiguration(layout: ReaderPageLayout) throws -> PageTurnConfiguration {
         let presentation: PageTurnPresentation = effect == "continuous"
             ? .continuous(axis: sdkAxis) : .paged(effect: sdkEffect, axis: sdkAxis)
-        var paper = PaperRenderingOptions(
+        let paper = PaperRenderingOptions(
             maximumSnapshotPixels: paperPixels,
-            stripCount: paperStrips)
+            stripCount: paperStrips,
+            showsCurlBacksideText: showsCurlBacksideText)
         let configuration = PageTurnConfiguration(
             presentation: presentation, spine: sdkSpine,
             paper: paper,
@@ -427,6 +433,7 @@ extension FullScreenDemoSettings {
             .init("shadowY", "阴影垂直偏移", .number(\.shadowY, -100...100, "点"))
         ]),
         .init(title: "纸张快照", hint: "仅卷曲和拱形效果消耗纸张快照；预算不包括正文图片及解码内存。", fields: [
+            .init("paperBackText", "纸背文字", "单页仿真翻卷时，纸背会透出正在翻动的页面文字。", .toggle(\.showsCurlBacksideText)),
             .init("paperPixels", "快照总像素上限", "当前页与目标页两张快照合计。", .integer(\.paperPixels, 65_536...16_777_216, "像素")),
             .init("paperStrips", "纸张条带数量", .integer(\.paperStrips, 32...256, "条"))
         ]),

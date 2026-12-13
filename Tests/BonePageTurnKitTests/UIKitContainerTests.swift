@@ -50,10 +50,11 @@ final class UIKitContainerTests: XCTestCase {
         XCTAssertTrue(reader.currentPage.controller.parent === reader)
         XCTAssertNil(old.parent)
         XCTAssertEqual(reader.children.count, 1)
-        XCTAssertEqual(events.count, 3)
+        XCTAssertEqual(events.count, 4)
         guard case .willBegin(let transition) = events[0] else { return XCTFail("缺少开始事件") }
-        XCTAssertEqual(events[1], .didCommit(transition))
-        XCTAssertEqual(events[2], .didSettle(transition, completed: true))
+        XCTAssertEqual(events[1], .didResolve(transition))
+        XCTAssertEqual(events[2], .didCommit(transition))
+        XCTAssertEqual(events[3], .didSettle(transition, completed: true))
     }
 
     func testCoverReversalCancelsAndDoesNotCommit() throws {
@@ -103,7 +104,8 @@ final class UIKitContainerTests: XCTestCase {
         await fulfillment(of: [tick], timeout: 2)
         XCTAssertEqual(cancelled.currentPage.identity.unitID, "a")
         XCTAssertEqual(events.count, settledCount)
-        XCTAssertEqual(events.count, 2)
+        // 开始 + 翻定 + 落定：本笔已翻定后才被失效取消，因此不会有提交。
+        XCTAssertEqual(events.count, 3)
         XCTAssertThrowsError(try cancelled.turn(.next))
     }
 

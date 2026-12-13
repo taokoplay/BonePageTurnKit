@@ -92,7 +92,7 @@ final class RobustnessRegressionTests: XCTestCase {
         var events: [PageTransitionEvent] = []
         reader.onTransition = { events.append($0) }
         XCTAssertTrue(try reader.turn(.next, animated: false))
-        XCTAssertEqual(events.count, 3)
+        XCTAssertEqual(events.count, 4)
         guard case .willBegin(let transaction) = events.first else { return XCTFail("开始事务缺失") }
         XCTAssertEqual(events.last, .didSettle(transaction, completed: true))
         XCTAssertEqual(reader.currentPage.identity.unitID, "b")

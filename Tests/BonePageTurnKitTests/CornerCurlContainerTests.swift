@@ -167,9 +167,18 @@ final class CornerCurlContainerTests: XCTestCase {
             return XCTFail("缺少事务开始", file: file, line: line)
         }
         let expected: [PageTransitionEvent] = completed
-            ? [.willBegin(transaction), .didCommit(transaction), .didSettle(transaction, completed: true)]
+            ? [.willBegin(transaction), .didResolve(transaction), .didCommit(transaction),
+               .didSettle(transaction, completed: true)]
             : [.willBegin(transaction), .didSettle(transaction, completed: false)]
-        XCTAssertEqual(events, expected, file: file, line: line)
+        if completed {
+            XCTAssertEqual(events, expected, file: file, line: line)
+        } else {
+            // 取消可能发生在翻定之前或之后（失效、挂起），翻定至多一次，且绝不能提交。
+            let resolves = events.filter { if case .didResolve = $0 { return true } else { return false } }
+            XCTAssertLessThanOrEqual(resolves.count, 1, file: file, line: line)
+            XCTAssertEqual(events.count, 2 + resolves.count, file: file, line: line)
+            XCTAssertEqual(events.last, .didSettle(transaction, completed: false), file: file, line: line)
+        }
     }
 
     /// - Parameters: actual: 实际 RGB；expected: 页面底色；file: 调用文件；line: 调用行。

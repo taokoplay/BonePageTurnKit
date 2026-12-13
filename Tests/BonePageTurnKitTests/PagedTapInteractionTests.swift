@@ -198,7 +198,8 @@ final class PagedTapInteractionTests: XCTestCase {
         reader.pageProvider = { [unowned self] _, _ in .page(self.page("previous")) }
         reader.onTransition = { _ in reject() }
         XCTAssertTrue(try reader.handleTap(at: CGPoint(x: 10, y: 300), animated: false))
-        XCTAssertEqual(rejected, 7)
+        // 四拍回调：开始、翻定、提交、落定，每次都尝试重入并被拒绝。
+        XCTAssertEqual(rejected, 8)
         reader.invalidate()
 
         let child = MountingPage()
@@ -211,7 +212,7 @@ final class PagedTapInteractionTests: XCTestCase {
             rejected += 1
         }
         layout(mountingReader)
-        XCTAssertEqual(rejected, 8)
+        XCTAssertEqual(rejected, 9)
         mountingReader.invalidate()
     }
 

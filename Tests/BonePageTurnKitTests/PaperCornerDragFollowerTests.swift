@@ -4,10 +4,10 @@ import XCTest
 @testable import BonePageTurnKit
 
 final class PaperCornerDragFollowerTests: XCTestCase {
-    /// 无参数；返回同一角落、两个可达控制点，避免时间测试依赖 UIKit。
+    /// 无参数；从普通区域选取两个可达控制点，避免边缘速度与 UIKit 影响通用时序测试。
     private func poses() throws -> (PaperCornerDrag, PaperCornerDrag) {
         let seed = try XCTUnwrap(PaperCornerDrag(size: CGSize(width: 320, height: 480), axis: .horizontal,
-            spread: false, inwardSign: -1, origin: CGPoint(x: 300, y: 20)))
+            spread: false, inwardSign: -1, origin: CGPoint(x: 280, y: 20)))
         return (try XCTUnwrap(seed.moved(to: CGPoint(x: 250, y: 70))),
                 try XCTUnwrap(seed.moved(to: CGPoint(x: 180, y: 100))))
     }
@@ -80,6 +80,186 @@ final class PaperCornerDragFollowerTests: XCTestCase {
         XCTAssertNotEqual(follower.current, target)
         for _ in 0..<6 { follower.advance(elapsed: 1.0 / 30) }
         XCTAssertEqual(follower.current, target); XCTAssertTrue(follower.isSettled)
+    }
+
+    func testContinuousSinglePageSwipeKeepsGripCloserToEachTouch() throws {
+        for refreshRate in [60, 120] {
+            let origin = CGPoint(x: 390, y: 351)
+            var seed = try XCTUnwrap(PaperCornerDrag(size: CGSize(width: 402, height: 874), axis: .horizontal,
+                spread: false, inwardSign: -1, origin: origin))
+            seed.prefersFlatTurn = true
+            var follower = PaperCornerDragFollower()
+            follower.update(seed, followsTouch: true)
+            let interval = 1 / Double(refreshRate)
+            var gaps: [CGFloat] = []
+            var last = seed
+            for tick in 1...Int(0.42 / interval) {
+                let point = CGPoint(x: origin.x - Double(tick) * interval * 640, y: origin.y)
+                last = try XCTUnwrap(seed.moved(to: point))
+                let previous = try XCTUnwrap(follower.current)
+                follower.update(last, followsTouch: true)
+                XCTAssertEqual(follower.current, previous)
+                follower.advance(elapsed: interval)
+                let x = try XCTUnwrap(follower.current).gripPosition.x
+                XCTAssertGreaterThanOrEqual(x, point.x - 1e-6)
+                XCTAssertLessThanOrEqual(x, previous.gripPosition.x + 1e-6)
+                if Double(tick) * interval >= 0.14 { gaps.append(x - point.x) }
+            }
+            let ordered = gaps.sorted()
+            XCTAssertLessThan(ordered[ordered.count / 2], refreshRate == 60 ? 24 : 29)
+            for _ in 0...Int(0.18 / interval) { follower.advance(elapsed: interval) }
+            XCTAssertEqual(follower.current, last)
+            XCTAssertTrue(follower.isSettled)
+        }
+    }
+
+    func testForwardTurnFromFreeEdgeFollowsShortDragsAndLimitsFastDrags() throws {
+        let size = CGSize(width: 390, height: 844)
+        for sign: CGFloat in [-1, 1] {
+            let origin = CGPoint(x: sign < 0 ? size.width - 24 : 24, y: 422)
+            var seed = try XCTUnwrap(PaperCornerDrag(size: size, axis: .horizontal, spread: false,
+                                                    inwardSign: sign, origin: origin))
+            seed.prefersFlatTurn = true
+            for refreshRate in [60, 120] {
+                let interval = 1.0 / Double(refreshRate)
+                let maximumStep = size.width * 2 * interval
+                for distance: CGFloat in [18, 216] {
+                    var follower = PaperCornerDragFollower(direction: .next)
+                    follower.update(seed, followsTouch: true)
+                    let start = seed.gripPosition.x
+                    var previousX = start
+                    var target = seed
+                    let movingTicks = refreshRate / 30
+                    for tick in 1...refreshRate {
+                        if tick <= movingTicks {
+                            let travel = distance * CGFloat(tick) / CGFloat(movingTicks)
+                            let finger = CGPoint(x: origin.x + sign * travel, y: origin.y)
+                            target = try XCTUnwrap(seed.moved(to: finger, direction: .next))
+                            let previous = follower.current
+                            follower.update(target, followsTouch: true)
+                            XCTAssertEqual(follower.current, previous)
+                        }
+                        follower.advance(elapsed: interval)
+                        let x = try XCTUnwrap(follower.current).gripPosition.x
+                        XCTAssertLessThanOrEqual(abs(x - previousX), maximumStep + 1e-6)
+                        if distance == 18, tick == refreshRate / 20 {
+                            let fraction = (x - start) / (target.gripPosition.x - start)
+                            XCTAssertGreaterThan(fraction, 0.25)
+                            XCTAssertLessThan(fraction, 0.36, "边缘轻拖应以约 400 ms 缓动贴合")
+                        }
+                        previousX = x
+                        if tick >= movingTicks, follower.isSettled { break }
+                    }
+                    XCTAssertTrue(follower.isSettled)
+                    XCTAssertEqual(try XCTUnwrap(follower.current).gripPosition.x,
+                                   origin.x + sign * distance, accuracy: 1e-6)
+                }
+            }
+        }
+    }
+
+    func testHorizontalSinglePagePreviousTurnHasConsistentVisibleCadenceWhileHeld() throws {
+        let size = CGSize(width: 390, height: 844)
+        let insets: [CGFloat] = [0, 4, 24, 38.5, 39.5, 45, 63, 97, 98, 130, 195, 360]
+        for sign: CGFloat in [1, -1] {
+            for refreshRate in [60, 120] {
+                let step = 1.0 / Double(refreshRate)
+                let movementFrames = refreshRate / 30
+                var timeToVisibleNinetyPercent: [TimeInterval] = []
+                for inset in insets {
+                    let origin = CGPoint(x: sign > 0 ? size.width - inset : inset, y: 422)
+                    var seed = try XCTUnwrap(PaperCornerDrag(size: size, axis: .horizontal, spread: false,
+                                                            inwardSign: sign, origin: origin))
+                    seed.prefersFlatTurn = true
+                    let start = try XCTUnwrap(seed.foldingPresentation(direction: .previous, size: size, spread: false))
+                    let expectedX = min(size.width, max(0, origin.x + sign * 18))
+                    let finger = CGPoint(x: expectedX, y: origin.y)
+                    let input = try XCTUnwrap(seed.moved(to: finger, direction: .previous))
+                    let end = try XCTUnwrap(input.foldingPresentation(direction: .previous, size: size, spread: false))
+                    let startArea = try XCTUnwrap(PaperCornerCurlGeometry.visiblePaperFraction(for: start, stripCount: 32))
+                    let endArea = try XCTUnwrap(PaperCornerCurlGeometry.visiblePaperFraction(for: end, stripCount: 32))
+                    let visibleTravel = endArea - startArea
+                    XCTAssertGreaterThan(visibleTravel, 0.4)
+                    let sample = "距边 \(inset) pt，\(refreshRate) Hz，方向 \(sign)"
+                    var follower = PaperCornerDragFollower(direction: .previous)
+                    follower.update(start, followsTouch: true)
+                    var lastX = start.gripPosition.x
+                    var peakStep: CGFloat = 0
+                    var timeToTenPercent: TimeInterval?
+                    var timeToNinetyPercent: TimeInterval?
+                    for tick in 1...refreshRate {
+                        if tick <= movementFrames {
+                            let distance = 18 * CGFloat(tick) / CGFloat(movementFrames)
+                            let finger = CGPoint(x: origin.x + sign * distance, y: origin.y)
+                            let touch = try XCTUnwrap(seed.moved(to: finger, direction: .previous))
+                            let target = try XCTUnwrap(touch.foldingPresentation(direction: .previous, size: size, spread: false))
+                            follower.update(target, followsTouch: true)
+                        }
+                        follower.advance(elapsed: step)
+                        let shown = try XCTUnwrap(follower.current)
+                        let x = shown.gripPosition.x
+                        XCTAssertGreaterThanOrEqual((x - lastX) * sign, -1e-6, sample)
+                        peakStep = max(peakStep, abs(x - lastX))
+                        let area = try XCTUnwrap(PaperCornerCurlGeometry.visiblePaperFraction(for: shown, stripCount: 32))
+                        if timeToTenPercent == nil, area - startArea >= visibleTravel * 0.1 {
+                            timeToTenPercent = Double(tick) * step
+                        }
+                        if timeToNinetyPercent == nil, area - startArea >= visibleTravel * 0.9 {
+                            timeToNinetyPercent = Double(tick) * step
+                        }
+                        lastX = x
+                        if tick >= movementFrames, follower.isSettled { break }
+                    }
+                    XCTAssertTrue(follower.isSettled, sample)
+                    XCTAssertEqual(lastX, expectedX, accuracy: 1e-6, sample)
+                    let peakSpeed = peakStep / (size.width * step)
+                    XCTAssertLessThanOrEqual(peakSpeed, 12 + 1e-6, sample)
+                    if inset == 0 { XCTAssertEqual(peakSpeed, 12, accuracy: 1e-6, sample) }
+                    let firstVisible = try XCTUnwrap(timeToTenPercent, sample)
+                    let mostlyUnfolded = try XCTUnwrap(timeToNinetyPercent, sample)
+                    XCTAssertLessThan(firstVisible, 0.15, sample)
+                    // 按 2 倍版的 160 ms 换算到 3 倍，允许一帧的采样量化误差。
+                    XCTAssertGreaterThanOrEqual(mostlyUnfolded - firstVisible + step, 0.16 * 2 / 3, sample)
+                    XCTAssertLessThan(mostlyUnfolded, 0.54, sample)
+                    timeToVisibleNinetyPercent.append(mostlyUnfolded)
+
+                    // 已经贴住时的 5 点微调只推进这一小段，仍在 200 ms 内到达。
+                    let adjustment = CGPoint(x: expectedX - sign * 5, y: origin.y)
+                    let adjustedInput = try XCTUnwrap(seed.moved(to: adjustment, direction: .previous))
+                    let adjusted = try XCTUnwrap(adjustedInput.foldingPresentation(direction: .previous, size: size, spread: false))
+                    follower.update(adjusted, followsTouch: true)
+                    XCTAssertEqual(follower.current, end, sample)
+                    for _ in 0..<Int(0.2 * Double(refreshRate)) { follower.advance(elapsed: step) }
+                    XCTAssertEqual(follower.current, adjusted, sample)
+                }
+                let slowest = try XCTUnwrap(timeToVisibleNinetyPercent.max())
+                let fastest = try XCTUnwrap(timeToVisibleNinetyPercent.min())
+                XCTAssertLessThan(slowest - fastest, 0.13)
+            }
+        }
+    }
+
+    func testFastReturningFollowLimitsAdvanceAfterLongStall() throws {
+        let size = CGSize(width: 390, height: 844)
+        let finger = CGPoint(x: size.width, y: size.height / 2)
+        var seed = try XCTUnwrap(PaperCornerDrag(size: size, axis: .horizontal, spread: false,
+                                                inwardSign: 1, origin: finger))
+        seed.prefersFlatTurn = true
+        let start = try XCTUnwrap(seed.foldingPresentation(direction: .previous, size: size, spread: false))
+        let input = try XCTUnwrap(seed.moved(to: finger, direction: .previous))
+        let end = try XCTUnwrap(input.foldingPresentation(direction: .previous, size: size, spread: false))
+        var delayed = PaperCornerDragFollower(direction: .previous)
+        delayed.update(start, followsTouch: true)
+        delayed.update(end, followsTouch: true)
+        var regular = delayed
+
+        delayed.advance(elapsed: 10)
+        regular.advance(elapsed: 1.0 / 60)
+
+        let shown = try XCTUnwrap(delayed.current)
+        XCTAssertEqual(shown, regular.current)
+        XCTAssertEqual(shown.gripPosition.x - start.gripPosition.x, 0.2 * size.width, accuracy: 1e-6)
+        XCTAssertFalse(delayed.isSettled)
     }
 }
 #endif

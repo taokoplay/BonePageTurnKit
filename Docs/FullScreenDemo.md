@@ -118,6 +118,7 @@
 
 | 字段 | 默认值 | SDK 入口或宿主行为 |
 | --- | --- | --- |
+| `paperBackText` | 关闭 | **纸背文字**。用于单页仿真，开启后在折起的纸背显示翻动页的文字透印。点「应用」保存，重启后恢复。对应 `PaperRenderingOptions.showsCurlBacksideText` |
 | `paperPixels` | 自适应 | `PaperRenderingOptions.maximumSnapshotPixels`，当前页与目标页两张原始快照的合计像素上限。默认按主屏幕两页原生像素合计 ×1.1 计算、钳制到 65,536...16,777,216（15 Pro Max 约 7.9 MP），iPhone 18、iPhone Duo 折叠屏、iPad 及更高倍率的未来机型自动覆盖，不做设备型号表；设置存档键为 v2，升级后旧存档按新默认重建一次（手动设置的性能档需重新输入；如 2 MP 可把松手尖峰从 293 ms 降到 84 ms，但 13 Pro 上整页快照会被放大约 0.58 倍、文字发粗） |
 | `paperStrips` | `128` | `PaperRenderingOptions.stripCount`，纸张几何预切条带数 |
 

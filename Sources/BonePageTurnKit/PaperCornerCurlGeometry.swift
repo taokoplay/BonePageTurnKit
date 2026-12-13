@@ -37,16 +37,6 @@ struct PaperCornerDrag: Equatable {
         if abs(cross) > 8 { prefersFlatTurn = false }
     }
 
-    /// 起手已主要沿翻页轴移动时选择整页平翻；仅有微小位移时用速度辅助判定。
-    static func isFlatGesture(translation: CGPoint, velocity: CGPoint, axis: PageTurnAxis) -> Bool {
-        guard translation.x.isFinite, translation.y.isFinite,
-              velocity.x.isFinite, velocity.y.isFinite else { return false }
-        let motion = max(abs(translation.x), abs(translation.y)) >= 4 ? translation : velocity
-        let primary = abs(axis == .horizontal ? motion.x : motion.y)
-        let cross = abs(axis == .horizontal ? motion.y : motion.x)
-        return primary > 0 && primary >= cross * 2
-    }
-
     var length: CGFloat { axis == .horizontal ? page.width : page.height }
     var progress: CGFloat {
         if effect == .arch {
@@ -342,6 +332,13 @@ struct PaperCornerDrag: Equatable {
         var next = self
         next.translation = CGPoint(x: translation.x + (end.x - translation.x) * t,
                                    y: translation.y + (end.y - translation.y) * t)
+        // 落平时让折痕逐渐平行于页边。横跨位移衰减更快，残余纸背在末帧前连续缩小。
+        let settlesOnMaterialPlane = direction == .previous ? completed : !completed
+        if settlesOnMaterialPlane {
+            let crossScale = 1 - t * t
+            if axis == .horizontal { next.translation.y *= crossScale }
+            else { next.translation.x *= crossScale }
+        }
         return next
     }
 
@@ -453,12 +450,25 @@ enum PaperCornerCurlGeometry {
         let total = canvas.width * canvas.height
         guard drag.page == canvas, total.isFinite, total > 0, (32...256).contains(stripCount) else { return nil }
         var area: CGFloat = 0
+        let xAxis = CGPoint(x: 1, y: 0), yAxis = CGPoint(x: 0, y: 1)
+        var polygon: [CGPoint] = [], scratch: [CGPoint] = []
+        polygon.reserveCapacity(10); scratch.reserveCapacity(10)
         for patch in patches(for: drag, stripCount: stripCount) where !patch.back {
-            var polygon = patch.projected
-            polygon = clip(polygon, normal: CGPoint(x: 1, y: 0), boundary: 0, keepLower: false)
-            polygon = clip(polygon, normal: CGPoint(x: 1, y: 0), boundary: canvas.width, keepLower: true)
-            polygon = clip(polygon, normal: CGPoint(x: 0, y: 1), boundary: 0, keepLower: false)
-            polygon = clip(polygon, normal: CGPoint(x: 0, y: 1), boundary: canvas.height, keepLower: true)
+            polygon.removeAll(keepingCapacity: true)
+            var insideCanvas = true
+            for source in patch.source {
+                let point = source.applying(patch.transform)
+                polygon.append(point)
+                if !(point.x >= 0 && point.x <= canvas.width && point.y >= 0 && point.y <= canvas.height) {
+                    insideCanvas = false
+                }
+            }
+            if !insideCanvas {
+                clip(polygon, normal: xAxis, boundary: 0, keepLower: false, into: &scratch)
+                clip(scratch, normal: xAxis, boundary: canvas.width, keepLower: true, into: &polygon)
+                clip(polygon, normal: yAxis, boundary: 0, keepLower: false, into: &scratch)
+                clip(scratch, normal: yAxis, boundary: canvas.height, keepLower: true, into: &polygon)
+            }
             guard polygon.count >= 3, let origin = polygon.first else { continue }
             for index in 1..<(polygon.count - 1) {
                 let a = polygon[index], b = polygon[index + 1]
@@ -553,15 +563,7 @@ enum PaperCornerCurlGeometry {
         return result
     }
 
-    /// - Parameters: polygon: 凸材料多边形；normal: 单位折痕法向；boundary: 投影界线；keepLower: 保留哪侧。
-    /// - Returns: 半平面裁切后的多边形，不插入非有限交点。
-    private static func clip(_ polygon: [CGPoint], normal: CGPoint, boundary: CGFloat, keepLower: Bool) -> [CGPoint] {
-        var result: [CGPoint] = []
-        clip(polygon, normal: normal, boundary: boundary, keepLower: keepLower, into: &result)
-        return result
-    }
-
-    /// 与返回数组版本使用相同的交点运算及顶点顺序；调用方提供独立的输出缓冲。
+    /// - Parameters: polygon: 凸材料多边形；normal: 单位法向；boundary: 投影界线；keepLower: 保留侧；result: 裁切输出缓冲。
     private static func clip(_ polygon: [CGPoint], normal: CGPoint, boundary: CGFloat, keepLower: Bool,
                              into result: inout [CGPoint]) {
         result.removeAll(keepingCapacity: true)

@@ -26,7 +26,7 @@ reader.animationDiagnosticsEnabled = false
 
 ## 如何判断动画为何不完整
 
-同一段翻页的日志使用相同编号，依次记录 `began → prepared → releaseStarted → frame → finished`；入队时额外记录 `queued`，等不到 GPU 新帧时记录 `waitingForFrame`。
+同一段翻页的日志使用相同编号，依次记录 `began → prepared → resolved → releaseStarted → frame → finished`；入队时额外记录 `queued`，等不到 GPU 新帧时记录 `waitingForFrame`。`resolved` 是“去向已定、动画未起播”的时刻，动画开启诊断时可用于核算渲染之前的确定延迟。
 
 - `finished reason=completed`：正常完成；可对照时长、推进时间、更新／提交／呈现次数。
 - `reason=cancelled/suspended/viewportChanged/offscreen/applicationInactive`：在对应进度被取消或中断。

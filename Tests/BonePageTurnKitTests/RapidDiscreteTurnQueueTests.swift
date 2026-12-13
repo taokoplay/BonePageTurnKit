@@ -148,7 +148,7 @@ final class RapidDiscreteTurnQueueTests: XCTestCase {
         XCTAssertEqual(reader.transitionDurationScale, 1, accuracy: 0.001)
     }
 
-    /// 无参数；关闭接管时纸张按队列完整播放；开启后仿真／拱页与轻量效果一样立即衔接。无返回值。
+    /// 单页仿真可同向叠加，其他纸面依序播放。
     func testPaperEffectHandOverFollowsHostSwitch() throws {
         for effect in [PageTurnEffect.curl, .arch] {
             for handsOver in [false, true] {
@@ -160,8 +160,8 @@ final class RapidDiscreteTurnQueueTests: XCTestCase {
                 XCTAssertTrue(try reader.turn(.previous))
                 XCTAssertTrue(try reader.turn(.previous))
                 XCTAssertTrue(reader.isTransitioning)
-                if handsOver {
-                    // 接管：第一笔推到终点落定，第二笔立即起播。
+                if handsOver && effect == .curl {
+                    // 逻辑页先交接，旧纸面继续按自己的时钟播放。
                     XCTAssertEqual(reader.currentPage.identity.unitID, "1")
                     XCTAssertEqual(commits, 1)
                 } else {
@@ -175,8 +175,8 @@ final class RapidDiscreteTurnQueueTests: XCTestCase {
         }
     }
 
-    /// 无参数；开启接管后新一笔立即起播，无需等上一段动画播完。无返回值。
-    func testHandoffStartsNextTurnImmediately() throws {
+    /// 没有独立纸面合成的分页效果在原动画播放完后再接上下一笔。
+    func testLightweightTurnWaitsForPrecedingAnimationEvenWhenOverlapEnabled() throws {
         let reader = try reader()
         defer { reader.invalidate() }
         reader.handsOverActiveTransitionOnNewIntent = true
@@ -186,10 +186,9 @@ final class RapidDiscreteTurnQueueTests: XCTestCase {
         }
         XCTAssertTrue(try reader.turn(.next))
         XCTAssertTrue(try reader.turn(.next))
-        // 接管：第一笔直接落定，第二笔在同一主队列周期起播，动画不重叠但也没有等待。
-        XCTAssertEqual(reader.currentPage.identity.unitID, "3")
+        XCTAssertEqual(reader.currentPage.identity.unitID, "2")
         XCTAssertTrue(reader.isTransitioning)
-        XCTAssertEqual(commits, [3])
+        XCTAssertTrue(commits.isEmpty)
         spin(reader) { !reader.isTransitioning && reader.currentPage.identity.unitID == "4" }
         XCTAssertEqual(reader.currentPage.identity.unitID, "4")
         XCTAssertEqual(commits, [3, 4])

@@ -198,6 +198,8 @@ extension FullScreenReaderDemoViewController {
         paged.nextTurnSlant = 0.05
         // 空闲预取邻页快照：点击翻页几乎零准备延迟。
         paged.prefetchNeighborSnapshots = true
+        paged.retainsRecentCurlSnapshots = scene.layout == .single && scene.settings.content == "text"
+            && scene.settings.effect == "curl" && !scene.settings.zoomEnabled
         paged.shouldHandleTap = { [weak self, weak scene, weak paged] point in
             guard let self, let scene, let paged, self.scene === scene, scene.settings.tapsEnabled else { return false }
             // 处理方在触点开始时固定；宿主先开始翻页后，快照覆盖层会改变当前命中树。
@@ -272,6 +274,7 @@ extension FullScreenReaderDemoViewController {
             guard let self, let scene, let paged, self.scene === scene else { return }
             switch event {
             case .willBegin: scene.lastEvent = "翻页开始"
+            case .didResolve: scene.lastEvent = "翻页已定"
             case .didCommit:
                 if scene.layout == .spread {
                     scene.focusedUnit = paged.visiblePageIdentities.compactMap { Int($0.unitID) }.first ?? scene.focusedUnit

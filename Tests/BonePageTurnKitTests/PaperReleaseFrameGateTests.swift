@@ -13,6 +13,17 @@ final class PaperReleaseFrameGateTests: XCTestCase {
         XCTAssertEqual(gate.step(elapsed: 1.0 / 120, submittedFrameCount: 2), 1.0 / 60)
     }
 
+    func testStaticStartAdvancesOneStepThenWaitsForGPU() {
+        let tick = 1.0 / 120
+        var gate = PaperReleaseFrameGate(waitsForGPU: true, submittedFrameCount: 0, startsOnStaticPage: true)
+        XCTAssertNil(gate.step(elapsed: 0, submittedFrameCount: 0))
+        XCTAssertEqual(gate.step(elapsed: tick, submittedFrameCount: 0), tick)
+        XCTAssertNil(gate.step(elapsed: tick, submittedFrameCount: 0))
+        XCTAssertNil(gate.step(elapsed: tick, submittedFrameCount: 0, framesExhausted: true))
+        XCTAssertEqual(gate.step(elapsed: tick, submittedFrameCount: 1), tick)
+        XCTAssertNil(gate.step(elapsed: tick, submittedFrameCount: 1))
+    }
+
     /// 无参数；只有新提交可推进，长停顿最多推进既有一帧上限，正常双驱动频率不会减半速度。无返回值。
     func testSubmissionAcknowledgementAndBoundedCatchup() throws {
         var gate = PaperReleaseFrameGate(waitsForGPU: true, submittedFrameCount: 8)

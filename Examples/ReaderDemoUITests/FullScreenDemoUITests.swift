@@ -94,6 +94,95 @@ final class FullScreenDemoUITests: XCTestCase {
         attachment.name = title; attachment.lifetime = .keepAlways; add(attachment)
     }
 
+    private func openPaperSettings(_ app: XCUIApplication) {
+        let body = app.textViews["fullscreen-demo-body"]
+        XCTAssertTrue(body.waitForExistence(timeout: 15), "阅读正文未就绪")
+        let settingsButton = app.buttons["reader-settings-button"]
+        if !settingsButton.isHittable {
+            // 横向分区按 x 坐标命中，在正文下部的中央区唤出菜单。
+            let canvas = app.otherElements["fullscreen-reader-canvas"]
+            canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.85)).tap()
+            _ = settingsButton.waitForExistence(timeout: 5)
+        }
+        settings(app)
+    }
+
+    func testCurlBacksideTextSettingDefaultsOffAndPersists() {
+        let app = launch()
+        openPaperSettings(app)
+        search("paperBackText", app: app)
+        let toggle = app.switches["setting-paperBackText"]
+        XCTAssertEqual(toggle.value as? String, "0")
+        capture(app, "纸背文字-默认关闭")
+        toggle.tap()
+        XCTAssertEqual(toggle.value as? String, "1")
+        apply(app)
+        app.terminate()
+
+        let restored = launch(reset: false)
+        defer { restored.terminate() }
+        openPaperSettings(restored)
+        search("paperBackText", app: restored)
+        let restoredToggle = restored.switches["setting-paperBackText"]
+        XCTAssertEqual(restoredToggle.value as? String, "1")
+        capture(restored, "纸背文字-应用后重新启动")
+        restoredToggle.tap()
+        XCTAssertEqual(restoredToggle.value as? String, "0")
+        apply(restored)
+    }
+
+    /// 真实文字页使用相同路径采集连续动作的落点与截图。
+    private func verifyCurlTextLanding(_ index: Int, sample: String, app: XCUIApplication) {
+        showMenu(app)
+        wait { (app.staticTexts["reader-position"].value as? String) == String(index) }
+        XCTAssertEqual(app.staticTexts["reader-position"].value as? String, String(index), sample)
+        app.buttons["reader-hide-menu"].tap()
+        wait { !app.buttons["reader-settings-button"].isHittable }
+        capture(app, sample)
+    }
+
+    private func curlTextDrag(_ app: XCUIApplication, from start: CGVector, to end: CGVector,
+                              speed: XCUIGestureVelocity = .fast, hold: TimeInterval = 0) {
+        let canvas = app.otherElements["fullscreen-reader-canvas"]
+        canvas.coordinate(withNormalizedOffset: start).press(forDuration: 0.01,
+            thenDragTo: canvas.coordinate(withNormalizedOffset: end), withVelocity: speed, thenHoldForDuration: hold)
+    }
+
+    func testCurlTextHorizontalSwipeAndDirectionChangeMatrix() {
+        let app = launch(); defer { app.terminate() }
+        mode("curl", axis: "横向", app: app)
+        verifyCurlTextLanding(0, sample: "仿真正文-横向起点", app: app)
+        curlTextDrag(app, from: CGVector(dx: 0.91, dy: 0.53), to: CGVector(dx: 0.49, dy: 0.51))
+        verifyCurlTextLanding(1, sample: "仿真正文-短触快滑", app: app)
+        curlTextDrag(app, from: CGVector(dx: 0.90, dy: 0.83), to: CGVector(dx: 0.12, dy: 0.59))
+        verifyCurlTextLanding(2, sample: "仿真正文-纸角长斜滑", app: app)
+        curlTextDrag(app, from: CGVector(dx: 0.91, dy: 0.5), to: CGVector(dx: 0.86, dy: 0.5), speed: .slow, hold: 0.25)
+        verifyCurlTextLanding(2, sample: "仿真正文-小幅回弹", app: app)
+        for _ in 0..<2 {
+            curlTextDrag(app, from: CGVector(dx: 0.85, dy: 0.54), to: CGVector(dx: 0.15, dy: 0.54))
+        }
+        curlTextDrag(app, from: CGVector(dx: 0.12, dy: 0.68), to: CGVector(dx: 0.85, dy: 0.58))
+        verifyCurlTextLanding(3, sample: "仿真正文-连续前翻后反向", app: app)
+    }
+
+    func testCurlTextDarkVerticalAndRTLMatrix() {
+        let app = launch(); defer { app.terminate() }
+        settings(app); choose("appearance", "dark", app: app); apply(app)
+        mode("curl", axis: "纵向", app: app)
+        curlTextDrag(app, from: CGVector(dx: 0.68, dy: 0.89), to: CGVector(dx: 0.54, dy: 0.19))
+        curlTextDrag(app, from: CGVector(dx: 0.55, dy: 0.86), to: CGVector(dx: 0.62, dy: 0.22))
+        curlTextDrag(app, from: CGVector(dx: 0.50, dy: 0.16), to: CGVector(dx: 0.44, dy: 0.83))
+        verifyCurlTextLanding(1, sample: "仿真正文-深色纵向连翻反向", app: app)
+
+        settings(app); choose("readingOrder", "rtl", app: app); apply(app)
+        mode("curl", axis: "横向", app: app)
+        curlTextDrag(app, from: CGVector(dx: 0.12, dy: 0.77), to: CGVector(dx: 0.83, dy: 0.56))
+        curlTextDrag(app, from: CGVector(dx: 0.14, dy: 0.48), to: CGVector(dx: 0.86, dy: 0.48))
+        verifyCurlTextLanding(3, sample: "仿真正文-深色RTL连续前翻", app: app)
+        curlTextDrag(app, from: CGVector(dx: 0.87, dy: 0.54), to: CGVector(dx: 0.15, dy: 0.42))
+        verifyCurlTextLanding(2, sample: "仿真正文-深色RTL回翻", app: app)
+    }
+
     /// 无参数；原生快速滑动、文字分区轻点和纵向连续输入都只按实际次数翻页。无返回值。
     func testRapidCurlNativeSwipesAndTextTaps() {
         let app = launch(); defer { app.terminate() }
@@ -635,7 +724,7 @@ final class FullScreenDemoUITests: XCTestCase {
         wait { !monitor.exists }
     }
 
-    /// 底部横拖按整页方向往返，斜拉仍可卷角；与几何回归一起覆盖真实手势入口。
+    /// 底部横拖按整页方向往返，斜拉可随手指卷角并完成翻页。
     func testBottomHorizontalCurlPanAndDiagonalPickup() {
         let app = launch(); defer { app.terminate() }
         mode("curl", axis: "横向", app: app)
@@ -655,7 +744,7 @@ final class FullScreenDemoUITests: XCTestCase {
         swipe(CGVector(dx: 0.12, dy: 0.92), CGVector(dx: 0.65, dy: 0.925), expected: 0,
               title: "底部整页平翻-向右回翻")
         swipe(CGVector(dx: 0.90, dy: 0.92), CGVector(dx: 0.48, dy: 0.60), expected: 1,
-              title: "底部明显斜拉-保留卷角")
+              title: "底部斜滑-跟手卷角")
     }
 
     /// 大幅快速回翻覆盖真实长文、连续输入与诊断面板，不以最终页码代替 GPU 阶段回归。

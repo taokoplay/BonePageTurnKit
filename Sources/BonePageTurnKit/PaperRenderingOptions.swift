@@ -6,12 +6,15 @@ public struct PaperRenderingOptions: Sendable, Equatable {
     public let maximumSnapshotPixels: Int
     /// 预切条带数量上限；每帧复用几何与图像，不在热路径重新裁图。
     public let stripCount: Int
+    /// 单页仿真的纸背是否展示翻动页的文字透印。
+    public let showsCurlBacksideText: Bool
     public static let standard = PaperRenderingOptions()
 
-    /// - Parameters: maximumSnapshotPixels: 65536...16777216 像素；stripCount: 32...256 条。
-    public init(maximumSnapshotPixels: Int = 4_194_304, stripCount: Int = 128) {
+    /// - Parameters: maximumSnapshotPixels: 65536...16777216 像素；stripCount: 32...256 条；showsCurlBacksideText: 单页仿真纸背文字开关。
+    public init(maximumSnapshotPixels: Int = 4_194_304, stripCount: Int = 128, showsCurlBacksideText: Bool = false) {
         self.maximumSnapshotPixels = maximumSnapshotPixels
         self.stripCount = stripCount
+        self.showsCurlBacksideText = showsCurlBacksideText
     }
 
     /// - Throws: 非法预算；不把错误配置静默钳制为另一档。

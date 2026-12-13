@@ -3,12 +3,12 @@ import Foundation
 /// 一次翻页的诊断快照。帧率来自回调时间；屏幕上限与申请值不代表实际呈现帧率。
 public struct PageTurnAnimationDiagnostic: Sendable {
     public enum Event: String, Sendable {
-        case began, prepared, queued, releaseStarted, frame, waitingForFrame, finished
+        case began, prepared, resolved, queued, releaseStarted, frame, waitingForFrame, finished
     }
 
     public enum EndReason: String, Sendable {
         case completed, cancelled, handoff, suspended, viewportChanged
-        case applicationInactive, offscreen, invalidated, snapshotFailure, memoryWarning
+        case applicationInactive, offscreen, invalidated, snapshotFailure, memoryWarning, finalFrameTimeout
         case unanimated, reducedMotion
     }
 

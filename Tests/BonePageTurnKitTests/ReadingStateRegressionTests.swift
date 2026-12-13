@@ -63,10 +63,11 @@ final class ReadingStateRegressionTests: XCTestCase {
                 } else { reader?.invalidate() }
             }
             XCTAssertTrue(try reader.turn(.next, animated: false))
-            XCTAssertEqual(events.count, 3)
+            XCTAssertEqual(events.count, 4)
             guard case .willBegin(let transaction) = events.first else { return XCTFail("缺少开始") }
-            XCTAssertEqual(events[1], .didCommit(transaction))
-            XCTAssertEqual(events[2], .didSettle(transaction, completed: true))
+            XCTAssertEqual(events[1], .didResolve(transaction))
+            XCTAssertEqual(events[2], .didCommit(transaction))
+            XCTAssertEqual(events[3], .didSettle(transaction, completed: true))
             XCTAssertFalse(reader.isActive)
         }
     }

@@ -3,10 +3,9 @@ import UIKit
 import MetalKit
 
 /// 同一设备共享着色管线；只在首次使用时编译，不在抓取或逐帧绘制时创建管线。
-@MainActor
 private final class PaperCornerMetalContext {
     enum Failure: Error { case unavailable, shader, texture, buffer, command }
-    static let shared: Result<PaperCornerMetalContext, Error> = Result { try PaperCornerMetalContext() }
+    @MainActor static let shared: Result<PaperCornerMetalContext, Error> = Result { try PaperCornerMetalContext() }
     let device: MTLDevice
     let queue: MTLCommandQueue
     let pipeline: MTLRenderPipelineState
@@ -41,22 +40,27 @@ private final class PaperCornerMetalContext {
         out.uv = v.uv; out.material = v.material; out.shade = v.shade; return out;
     }
     fragment float4 cornerFragment(CornerOutput in [[stage_in]], texture2d<float> current [[texture(0)]],
-                                   texture2d<float> target [[texture(1)]], constant float4 &paper [[buffer(0)]]) {
+                                   texture2d<float> target [[texture(1)]], constant float4 &paper [[buffer(0)]],
+                                   constant float &backsideTextOpacity [[buffer(1)]]) {
         if (in.material > 2.5) { return float4(0, 0, 0, in.shade); }
         // 幽灵收尾层：露出的底页区域写透明，由下方新一笔纸面补齐；纸背与阴影保持不透明。
         if (in.material > 0.5 && in.material < 1.5 && paper.a < 0.5) { return float4(0, 0, 0, 0); }
         constexpr sampler imageSampler(coord::normalized, address::clamp_to_edge, filter::linear);
-        // 单页背材保留移动纸页的透印，源坐标随纸面反折；弧面和平面采用相同混合。
-        // 0.52 让纸背能读出整行正文（外部参考录屏实测约 +10% 亮度、正文可读），同时仍压住纸色底。
-        float4 color = in.material > 1.5 ? mix(paper, current.sample(imageSampler, in.uv), 0.52)
-            : (in.material > 0.5 ? target.sample(imageSampler, in.uv) : current.sample(imageSampler, in.uv));
+        float4 color;
+        if (in.material > 1.5) {
+            color = paper;
+            if (backsideTextOpacity > 0.0) {
+                color = mix(paper, current.sample(imageSampler, in.uv), backsideTextOpacity);
+            }
+        } else {
+            color = in.material > 0.5 ? target.sample(imageSampler, in.uv) : current.sample(imageSampler, in.uv);
+        }
         return float4(color.rgb * (1.0 - in.shade), 1);
     }
     """
 }
 
 /// 四角卷曲的 GPU 绘制器。正反面和阴影共用一批三角形，一次提交；没有逐块整页重绘。
-@MainActor
 final class PaperCornerMetalRenderer {
     private struct Vertex {
         let point: SIMD2<Float>
@@ -74,10 +78,27 @@ final class PaperCornerMetalRenderer {
         let gpu: TimeInterval
     }
     /// 位图与其已上传纹理成对交接；只接受同一 CGImage 和同一 Metal 设备。
-    struct TextureSnapshot {
-        let image: CGImage
-        let texture: MTLTexture
+    /// 纹理上传完成后只作为着色器输入读取，跨队列期间不写入纹理或其元数据。
+    struct TextureSnapshot: @unchecked Sendable {
+        fileprivate let image: CGImage
+        fileprivate let texture: MTLTexture
     }
+    private struct TextureInputs: Sendable {
+        let current: CGImage
+        let target: CGImage
+        let cachedCurrent: TextureSnapshot?
+        let cachedTarget: TextureSnapshot?
+
+        var uploadCount: Int { (cachedCurrent == nil ? 1 : 0) + (cachedTarget == nil ? 1 : 0) }
+
+        func load(using loader: MTKTextureLoader) throws -> (current: TextureSnapshot, target: TextureSnapshot) {
+            (try cachedCurrent ?? PaperCornerMetalRenderer.uploadTexture(current, using: loader),
+             try cachedTarget ?? PaperCornerMetalRenderer.uploadTexture(target, using: loader))
+        }
+    }
+    // 同时最多上传一笔接管的纹理，独立于取 drawable 的队列。
+    private static let textureUploadQueue = DispatchQueue(label: "BonePageTurnKit.cornerTextureUpload", qos: .userInitiated)
+    private var deferredTextures: TextureInputs?
     private(set) var targetPageSnapshot: TextureSnapshot?
     private(set) var textureUploadCount = 0
 
@@ -86,19 +107,18 @@ final class PaperCornerMetalRenderer {
     private var target: MTLTexture?
     private let size: CGSize
     private let axis: PageTurnAxis
-    private let direction: PageTurnDirection
+    fileprivate let direction: PageTurnDirection
     private let readingOrder: ReaderReadingOrder
     private let spread: Bool
     private let strips: Int
     private let color: SIMD4<Float>
+    private let backsideTextOpacity: Float
     private var slots: [Slot] = []
     private var nextSlot = 0
     private var vertices: [Vertex] = []
     private let maximumVertices: Int
     private(set) var lastTiming: Timing?
     private(set) var submittedFrameCount = 0
-    /// 幽灵收尾层：底页采样写透明、清屏透明，供新旧纸面同屏堆叠合成。
-    var ghostUnderPage = false
     var collectsPresentationMetrics = false {
         didSet {
             guard oldValue != collectsPresentationMetrics else { return }
@@ -118,57 +138,50 @@ final class PaperCornerMetalRenderer {
     var isActive: Bool { current != nil && target != nil && !slots.isEmpty }
 
     /// 预热编译；没有 Metal 的系统保留同几何的软件绘制路径。
-    static func prewarm() { _ = PaperCornerMetalContext.shared }
+    @MainActor static func prewarm() { _ = PaperCornerMetalContext.shared }
     static var isSupported: Bool { MTLCreateSystemDefaultDevice() != nil }
 
     /// 空闲预取路径专用：按正式捕获的同款选项上传纹理；设备不可用返回 nil。
+    @MainActor
     static func prefetchTexture(_ image: CGImage) -> TextureSnapshot? {
         guard case .success(let context) = PaperCornerMetalContext.shared else { return nil }
-        let options: [MTKTextureLoader.Option: Any] = [.SRGB: false, .origin: MTKTextureLoader.Origin.topLeft,
-            .textureUsage: MTLTextureUsage.shaderRead.rawValue, .textureStorageMode: MTLStorageMode.private.rawValue]
-        do { return TextureSnapshot(image: image, texture: try context.loader.newTexture(cgImage: image, options: options)) }
-        catch { return nil }
+        return try? uploadTexture(image, using: context.loader)
     }
 
-    /// - Parameters: current: 当前页快照；target: 目标页快照；size: 点坐标视口；axis: 翻页轴；spread: 是否双页；strips: 曲面精度；paperColor: 单页纸背底色。
+    private static func uploadTexture(_ image: CGImage, using loader: MTKTextureLoader) throws -> TextureSnapshot {
+        let options: [MTKTextureLoader.Option: Any] = [.SRGB: false, .origin: MTKTextureLoader.Origin.topLeft,
+            .textureUsage: MTLTextureUsage.shaderRead.rawValue, .textureStorageMode: MTLStorageMode.private.rawValue]
+        return TextureSnapshot(image: image, texture: try loader.newTexture(cgImage: image, options: options))
+    }
+
+    /// - Parameters: current: 当前页快照；target: 目标页快照；size: 点坐标视口；axis: 翻页轴；spread: 是否双页；strips: 曲面精度；paperColor: 单页纸背底色；defersTextureUpload: 缺失纹理是否延后上传。
     /// - Throws: 本机 Metal 资源创建失败；不创建另一种翻页效果。
+    @MainActor
     init(current: CGImage, target: CGImage, size: CGSize, axis: PageTurnAxis,
          spread: Bool, strips: Int, paperColor: UIColor, direction: PageTurnDirection = .next,
          cachedCurrentTexture: TextureSnapshot? = nil, cachedTargetTexture: TextureSnapshot? = nil,
-         readingOrder: ReaderReadingOrder = .leftToRight, effect: PageTurnEffect = .curl) throws {
+         readingOrder: ReaderReadingOrder = .leftToRight, effect: PageTurnEffect = .curl,
+         backsideTextOpacity: Float = 0, defersTextureUpload: Bool = false) throws {
         context = try PaperCornerMetalContext.shared.get()
         self.size = size; self.axis = axis; self.direction = direction; self.spread = spread; self.strips = strips
         self.readingOrder = readingOrder
+        self.backsideTextOpacity = backsideTextOpacity
         maximumVertices = effect == .arch ? 32_768 : 8_192
         let rgb = paperColor.cgColor.converted(to: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(), intent: .defaultIntent, options: nil)
         let components = rgb?.components ?? [1, 1, 1, 1]
         color = components.count >= 3 ? SIMD4(Float(components[0]), Float(components[1]), Float(components[2]), 1)
             : SIMD4(repeating: Float(components.first ?? 1))
-        let options: [MTKTextureLoader.Option: Any] = [.SRGB: false, .origin: MTKTextureLoader.Origin.topLeft,
-            .textureUsage: MTLTextureUsage.shaderRead.rawValue, .textureStorageMode: MTLStorageMode.private.rawValue]
-        let currentPage: TextureSnapshot
-        if let cached = cachedCurrentTexture, cached.image === current,
-           cached.texture.device.registryID == context.device.registryID,
-           cached.texture.width == current.width, cached.texture.height == current.height {
-            currentPage = cached
-        } else {
-            currentPage = TextureSnapshot(image: current, texture: try context.loader.newTexture(cgImage: current, options: options))
-            textureUploadCount += 1
+        func compatible(_ cached: TextureSnapshot?, with image: CGImage) -> TextureSnapshot? {
+            guard let cached, cached.image === image,
+                  cached.texture.device.registryID == context.device.registryID,
+                  cached.texture.width == image.width, cached.texture.height == image.height else { return nil }
+            return cached
         }
-        let targetPage: TextureSnapshot
-        if let cached = cachedTargetTexture, cached.image === target,
-           cached.texture.device.registryID == context.device.registryID,
-           cached.texture.width == target.width, cached.texture.height == target.height {
-            targetPage = cached
-        } else {
-            targetPage = TextureSnapshot(image: target, texture: try context.loader.newTexture(cgImage: target, options: options))
-            textureUploadCount += 1
-        }
-        targetPageSnapshot = targetPage
-        // 回翻的运动纸张统一取上一页，底页仍为当前页；正翻角色不变。
-        let swapsPages = direction == .previous
-        self.current = swapsPages ? targetPage.texture : currentPage.texture
-        self.target = swapsPages ? currentPage.texture : targetPage.texture
+        let inputs = TextureInputs(current: current, target: target,
+            cachedCurrent: compatible(cachedCurrentTexture, with: current),
+            cachedTarget: compatible(cachedTargetTexture, with: target))
+        if defersTextureUpload, inputs.uploadCount > 0 { deferredTextures = inputs }
+        else { bindTextures(try inputs.load(using: context.loader), uploadCount: inputs.uploadCount) }
         for _ in 0..<3 {
             guard let buffer = context.device.makeBuffer(length: maximumVertices * MemoryLayout<Vertex>.stride, options: .storageModeShared) else {
                 throw PaperCornerMetalContext.Failure.buffer
@@ -178,12 +191,40 @@ final class PaperCornerMetalRenderer {
         vertices.reserveCapacity(maximumVertices)
     }
 
-    /// - Parameter layer: 本视图拥有的 Metal 图层；无返回值，仅配置资源，不抓取 drawable。
-    func configure(_ layer: CAMetalLayer) {
+    private func bindTextures(_ pages: (current: TextureSnapshot, target: TextureSnapshot), uploadCount: Int) {
+        targetPageSnapshot = pages.target
+        textureUploadCount = uploadCount
+        // 回翻的运动纸张取上一页，底页取当前页。
+        current = direction == .previous ? pages.target.texture : pages.current.texture
+        target = direction == .previous ? pages.current.texture : pages.target.texture
+    }
+
+    /// - Parameter completion: 主线程接收本次上传结果，视图就绪后才开始提交 drawable。
+    /// - Returns: 可取消的上传任务，纹理全命中时为 nil。
+    @MainActor
+    func startDeferredTextureUpload(_ completion: @escaping @MainActor (Bool) -> Void) -> DispatchWorkItem? {
+        guard let inputs = deferredTextures else { return nil }
+        deferredTextures = nil
+        let device = context.device
+        let work = DispatchWorkItem { [weak self] in
+            let pages = autoreleasepool { try? inputs.load(using: MTKTextureLoader(device: device)) }
+            DispatchQueue.main.async { [weak self] in
+                // 准备期间尚无渲染提交。退场清空缓冲后，迟到结果只释放其资源。
+                guard let self, !self.slots.isEmpty else { return }
+                if let pages { self.bindTextures(pages, uploadCount: inputs.uploadCount) }
+                completion(pages != nil)
+            }
+        }
+        Self.textureUploadQueue.async(execute: work)
+        return work
+    }
+
+    /// - Parameters: layer: 本视图拥有的 Metal 图层；synchronizesPresentation: 是否随 UIKit 图层事务呈现。
+    func configure(_ layer: CAMetalLayer, synchronizesPresentation: Bool = false) {
         layer.device = context.device; layer.pixelFormat = .bgra8Unorm
         layer.framebufferOnly = true; layer.maximumDrawableCount = 3
         layer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
-        layer.isOpaque = true; layer.presentsWithTransaction = false
+        layer.presentsWithTransaction = synchronizesPresentation
     }
 
     /// - Parameters: drag: 最新触点；layer: 显示图层。
@@ -206,10 +247,14 @@ final class PaperCornerMetalRenderer {
         folding.interactivePresentation(direction: direction, size: size, spread: spread)
     }
 
-    /// - Parameters: drag: 已求得的材料折面；drawable: 目标图层。返回是否成功提交，不再重复转换回翻坐标。
-    func presentFolding(_ drag: PaperCornerDrag, drawable: CAMetalDrawable) -> Bool {
+    /// - Parameters: drag: 已求得的材料折面；drawable: 目标图层；ghostUnderPage: 当前帧的底页是否透明；
+    ///   onScheduled: 主线程呈现所需的调度回执，nil 时沿用 Metal 的异步呈现。
+    /// - Returns: 是否成功提交。
+    func presentFolding(_ drag: PaperCornerDrag, drawable: CAMetalDrawable, ghostUnderPage: Bool = false,
+                        onScheduled: (@Sendable (Bool) -> Void)? = nil) -> Bool {
         guard isActive, let index = availableSlot() else { return false }
-        return encode(drag, texture: drawable.texture, drawable: drawable, slot: index, wait: false)
+        return encode(drag, texture: drawable.texture, drawable: drawable, slot: index, wait: false,
+                      ghostUnderPage: ghostUnderPage, onScheduled: onScheduled)
     }
 
     /// - Parameter drag: 被测触点；返回 GPU 的真实绘制结果和提交／执行时间。只用于离屏验收，不进入原生手势路径。
@@ -232,6 +277,7 @@ final class PaperCornerMetalRenderer {
 
     /// 失效时停止接收新帧；已提交命令自行持有其 GPU 资源直至执行结束。无参数及返回值。
     func invalidate() {
+        deferredTextures = nil
         current = nil; target = nil; targetPageSnapshot = nil; slots.removeAll(); vertices.removeAll(keepingCapacity: false)
     }
 
@@ -259,7 +305,8 @@ final class PaperCornerMetalRenderer {
 
     /// - Parameters: drag: 抓取状态；texture: 输出纹理；drawable: 可选屏幕输出；slot: 空闲缓冲区；wait: 仅离屏验收同步等待。
     /// - Returns: 是否已提交；正常显示路径从不等待命令完成。
-    private func encode(_ drag: PaperCornerDrag, texture: MTLTexture, drawable: CAMetalDrawable?, slot: Int, wait: Bool) -> Bool {
+    private func encode(_ drag: PaperCornerDrag, texture: MTLTexture, drawable: CAMetalDrawable?, slot: Int, wait: Bool,
+                        ghostUnderPage: Bool = false, onScheduled: (@Sendable (Bool) -> Void)? = nil) -> Bool {
         guard let current, let target, slots.indices.contains(slot) else { return false }
         let start = CACurrentMediaTime()
         buildVertices(drag)
@@ -282,6 +329,8 @@ final class PaperCornerMetalRenderer {
         if ghostUnderPage { paper.w = 0 }
         encoder.setVertexBytes(&viewport, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
         encoder.setFragmentBytes(&paper, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+        var backsideTextOpacity = self.backsideTextOpacity
+        encoder.setFragmentBytes(&backsideTextOpacity, length: MemoryLayout<Float>.stride, index: 1)
         encoder.setFragmentTexture(current, index: 0); encoder.setFragmentTexture(target, index: 1)
         encoder.setCullMode(.none)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertices.count)
@@ -298,7 +347,12 @@ final class PaperCornerMetalRenderer {
                 }
             }
             #endif
-            command.present(drawable)
+            if let onScheduled {
+                command.addScheduledHandler { onScheduled($0.status != .error) }
+                command.addCompletedHandler { if $0.status == .error { onScheduled(false) } }
+            } else {
+                command.present(drawable)
+            }
         }
         slots[slot].command = command; command.commit(); submittedFrameCount += 1
         let cpu = CACurrentMediaTime() - start
@@ -393,8 +447,16 @@ final class PaperCornerMetalView: UIView {
     override class var layerClass: AnyClass { CAMetalLayer.self }
     private let renderer: PaperCornerMetalRenderer
     private let clock = ReaderDisplayLink()
-    private var pending: PaperCornerDrag?
-    private var follower = PaperCornerDragFollower()
+    private struct FrameTarget: Equatable {
+        let drag: PaperCornerDrag
+        let followsTouch: Bool
+    }
+    /// drawable 从取用队列移交给主线程后，只在主线程发起 CA 呈现。
+    private struct ScheduledDrawable: @unchecked Sendable {
+        let value: CAMetalDrawable
+    }
+    private var pending: FrameTarget?
+    private var follower: PaperCornerDragFollower
     private(set) var submittedFrameCount = 0
     private(set) var submittedDrag: PaperCornerDrag?
     /// 追随已收敛且没有待提交姿态：之后不会再产生新提交。
@@ -408,37 +470,63 @@ final class PaperCornerMetalView: UIView {
         submittedDrag ?? follower.current.flatMap { renderer.interactivePresentation($0) }
     }
     private var active = true
+    private var waitsForTextures: Bool
+    private let synchronizesPresentation: Bool
     private var idleFrames = 0
     private let drawableQueue = DispatchQueue(label: "BonePageTurnKit.cornerDrawable", qos: .userInteractive)
     private var acquiringDrawable = false
+    private var frameRequestNumber: UInt = 0
+    /// 已取走一个拖动或收尾姿态，等待提交结果回到主线程。
+    var hasFrameInFlight: Bool { acquiringDrawable }
     /// 原生收尾和绘制共用此时钟；每次取 drawable 前先推进一笔待显示姿态。
     var beforeRender: ((TimeInterval) -> Void)? {
-        didSet { if beforeRender != nil { clock.start(maximumFramesPerSecond: window?.screen.maximumFramesPerSecond) } }
+        didSet { startClockIfReady() }
     }
     var drivesNativeRelease: Bool { beforeRender != nil && clock.isRunning }
 
-    /// - Parameters: renderer: 本次翻页拥有的资源；frame: 全幅纸面坐标。
-    init(renderer: PaperCornerMetalRenderer, frame: CGRect) {
+    /// - Parameters: renderer: 本次翻页拥有的资源；frame: 全幅纸面坐标；waitsForTextures: 首帧是否等待纹理；
+    ///   synchronizesPresentation: 是否随 UIKit 图层事务呈现。
+    init(renderer: PaperCornerMetalRenderer, frame: CGRect, waitsForTextures: Bool = false,
+         synchronizesPresentation: Bool = false) {
+        self.synchronizesPresentation = synchronizesPresentation
         self.renderer = renderer
+        follower = PaperCornerDragFollower(direction: renderer.direction)
+        self.waitsForTextures = waitsForTextures
         super.init(frame: frame)
         isUserInteractionEnabled = false; isOpaque = true; isHidden = true
-        if let metal = layer as? CAMetalLayer { renderer.configure(metal) }
+        if let metal = layer as? CAMetalLayer { renderer.configure(metal, synchronizesPresentation: synchronizesPresentation) }
         clock.onTick = { [weak self] elapsed in self?.renderLatest(elapsed: elapsed) }
     }
     @available(*, unavailable) required init?(coder: NSCoder) { nil }
+
+    private var ghostUnderPage = false
 
     /// - Parameters: drag: 最新逻辑触点；followsTouch: 拖动时轻缓跟随，收尾直接使用已求得姿态。
     /// - Returns: 无返回值；中间过时目标直接覆盖，不排队重播。
     func update(_ drag: PaperCornerDrag, followsTouch: Bool = false) {
         guard active, let folding = renderer.foldingPresentation(drag) else { return }
         // 两个方向都在实际材料坐标中追随；回翻起手从画布外连续翻向手指，而非先跳半页。
-        pending = folding; follower.update(folding, followsTouch: followsTouch)
-        idleFrames = 0; clock.start(maximumFramesPerSecond: window?.screen.maximumFramesPerSecond)
+        pending = FrameTarget(drag: folding, followsTouch: followsTouch)
+        follower.update(folding, followsTouch: followsTouch)
+        idleFrames = 0; startClockIfReady()
     }
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window == nil { clock.stop() }
-        else if pending != nil || beforeRender != nil { clock.start(maximumFramesPerSecond: window?.screen.maximumFramesPerSecond) }
+        else { startClockIfReady() }
+    }
+
+    func texturesDidBecomeReady() {
+        waitsForTextures = false
+        startClockIfReady()
+        // 纹理刚就绪时可直接准备首帧，避免再等一个显示时钟周期。
+        guard let screen = window?.screen else { return }
+        renderLatest(elapsed: 1 / Double(max(1, screen.maximumFramesPerSecond)))
+    }
+
+    private func startClockIfReady() {
+        guard active, !waitsForTextures, pending != nil || beforeRender != nil else { return }
+        clock.start(maximumFramesPerSecond: window?.screen.maximumFramesPerSecond)
     }
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -451,14 +539,20 @@ final class PaperCornerMetalView: UIView {
 
     /// 幽灵收尾层外观：宿主视图与 Metal 图层转透明，底页区域由着色器写透明。无返回值。
     func setGhostUnderPage(_ on: Bool) {
-        renderer.ghostUnderPage = on
-        isOpaque = !on
-        backgroundColor = on ? .clear : nil
-        if let metal = layer as? CAMetalLayer { metal.isOpaque = !on }
+        guard ghostUnderPage != on else { return }
+        ghostUnderPage = on
+        if synchronizesPresentation, pending == nil, let folding = follower.current {
+            // 底页换到下一层后，用同一姿态补交一张透明帧。
+            pending = FrameTarget(drag: folding, followsTouch: false)
+            startClockIfReady()
+        }
     }
 
     /// 清理时钟和纹理；无参数及返回值。
-    func invalidate() { active = false; beforeRender = nil; pending = nil; submittedDrag = nil; follower.reset(); clock.stop(); renderer.invalidate() }
+    func invalidate() {
+        active = false; beforeRender = nil; pending = nil; submittedDrag = nil; follower.reset(); clock.stop()
+        drawableQueue.sync { renderer.invalidate() }
+    }
 
     /// - Parameter elapsed: 可见帧推进秒数；只有成功提交画面后才保留进度，等待不产生隐藏快进。
     /// - Returns: 无返回值；只提交当前姿态，停手收敛后停止空闲绘制。
@@ -472,30 +566,60 @@ final class PaperCornerMetalView: UIView {
             if idleFrames >= 2, beforeRender == nil { clock.stop() }
             return
         }
-        guard bounds.width > 0, bounds.height > 0, !acquiringDrawable, renderer.canSubmitFrame else { return }
-        layoutIfNeeded(); acquiringDrawable = true
-        // nextDrawable 可能等待显示服务器归还资源；任何情况下都不占用主线程。
-        // ObjC drawable 的所有权只沿此单一任务回传；工作队列不读写任何视图状态。
-        let request = DispatchWorkItem { [weak self] in
-            let drawable = metal.nextDrawable()
-            let completion = DispatchWorkItem { [weak self] in
+        guard bounds.width > 0, bounds.height > 0, !acquiringDrawable,
+              let latest = pending else { return }
+        var next = follower
+        next.advance(elapsed: elapsed)
+        guard let shown = next.current else { return }
+        let renderer = renderer
+        let ghostUnderPage = self.ghostUnderPage
+        layoutIfNeeded()
+        acquiringDrawable = true
+        frameRequestNumber &+= 1
+        let requestNumber = frameRequestNumber
+        let renderedFollower = next
+        let synchronizesPresentation = self.synchronizesPresentation
+        let receive: @Sendable (Bool, ScheduledDrawable?) -> Void = { [weak self] submitted, drawable in
+            DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
-                    guard let self else { return }
+                    guard let self, self.acquiringDrawable, self.frameRequestNumber == requestNumber else { return }
                     self.acquiringDrawable = false
-                    guard self.active, self.window != nil, let drawable, let latest = self.pending else { return }
-                    var next = self.follower
-                    next.advance(elapsed: elapsed)
-                    guard let shown = next.current else { return }
-                    if self.renderer.presentFolding(shown, drawable: drawable) {
-                        self.follower = next
-                        self.submittedFrameCount += 1
-                        self.submittedDrag = self.renderer.interactivePresentation(shown)
-                        if self.follower.isSettled, self.pending == latest { self.pending = nil }
-                        self.isHidden = false; self.idleFrames = 0
+                    guard self.active, self.window != nil, submitted else { return }
+                    if let drawable {
+                        // 旧帧可能仍含完整底页，交给下一层之后只能呈现透明版本。
+                        guard self.ghostUnderPage == ghostUnderPage else { return }
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(true)
+                        drawable.value.present()
+                        if self.isHidden { self.isHidden = false }
+                        CATransaction.commit()
+                    } else if self.isHidden {
+                        self.isHidden = false
                     }
+                    self.follower = renderedFollower
+                    self.submittedFrameCount += 1
+                    self.submittedDrag = renderer.interactivePresentation(shown)
+                    if let newest = self.pending, newest != latest {
+                        // 旧帧确实已呈现，从这一帧衔接到回执期间收到的新触点或收尾姿态。
+                        self.follower.update(newest.drag, followsTouch: newest.followsTouch)
+                    } else if self.follower.isSettled {
+                        self.pending = nil
+                    }
+                    self.idleFrames = 0
                 }
             }
-            DispatchQueue.main.async(execute: completion)
+        }
+        let request = DispatchWorkItem {
+            guard let drawable = metal.nextDrawable() else { receive(false, nil); return }
+            if synchronizesPresentation {
+                let scheduled = ScheduledDrawable(value: drawable)
+                let submitted = renderer.presentFolding(shown, drawable: drawable, ghostUnderPage: ghostUnderPage) { ready in
+                    receive(ready, scheduled)
+                }
+                if !submitted { receive(false, nil) }
+            } else {
+                receive(renderer.presentFolding(shown, drawable: drawable, ghostUnderPage: ghostUnderPage), nil)
+            }
         }
         drawableQueue.async(execute: request)
     }

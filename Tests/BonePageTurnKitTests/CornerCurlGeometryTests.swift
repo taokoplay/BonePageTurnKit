@@ -557,6 +557,41 @@ final class CornerCurlGeometryTests: XCTestCase {
         }
     }
 
+    func testDiagonalEdgeGripFlattensContinuouslyAtBothReleaseEndpoints() throws {
+        for axis in [PageTurnAxis.horizontal, .vertical] {
+            let size = axis == .horizontal ? CGSize(width: 390, height: 844) : CGSize(width: 844, height: 390)
+            for direction in [PageTurnDirection.next, .previous] {
+                let completed = direction == .previous
+                for sign: CGFloat in [-1, 1] {
+                    for lowerEdge in [false, true] {
+                        let cross: CGFloat = lowerEdge ? 650 : 180
+                        let crossTravel: CGFloat = lowerEdge ? -100 : 70
+                        let origin = point(sign < 0 ? 365 : 25, cross, axis: axis)
+                        let to = point(sign < 0 ? (completed ? 90 : 282) : (completed ? 300 : 108),
+                                       cross + crossTravel, axis: axis)
+                        var seed = try XCTUnwrap(PaperCornerDrag(size: size, axis: axis, spread: false,
+                            inwardSign: sign, origin: origin))
+                        seed.prefersFlatTurn = true
+                        seed.trackPanAngle(to: to)
+                        let drag = try XCTUnwrap(seed.moved(to: to, direction: direction))
+                        func backArea(at fraction: CGFloat) throws -> CGFloat {
+                            let pose = drag.released(completed: completed, fraction: fraction,
+                                direction: direction, angleIntent: drag)
+                            let material = try XCTUnwrap(pose.foldingPresentation(direction: direction, size: size, spread: false))
+                            let patches = PaperCornerCurlGeometry.patches(for: material, stripCount: 64)
+                            return patches.filter(\.back).reduce(0) { $0 + area($1.projected) } / (size.width * size.height)
+                        }
+                        XCTAssertEqual(drag.released(completed: completed, fraction: 0, direction: direction), drag)
+                        XCTAssertGreaterThan(try backArea(at: 0.5), 0.005, "斜折应在收尾中段仍实际可见")
+                        let almostFlat = try backArea(at: 0.9999)
+                        XCTAssertLessThan(almostFlat, 0.0005, "\(axis) \(direction) \(sign) \(lowerEdge)：末帧前纸背应已收拢")
+                        XCTAssertEqual(try backArea(at: 1), 0)
+                    }
+                }
+            }
+        }
+    }
+
     /// 无参数；中央书脊选择物理起始半页，进度按半页计算，终点覆盖另一半页。无返回值。
     func testSpreadPlansOnlyThePhysicalStartingHalfOnBothAxes() throws {
         let size = CGSize(width: 320, height: 480)

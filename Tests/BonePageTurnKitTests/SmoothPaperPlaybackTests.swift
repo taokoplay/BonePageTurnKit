@@ -53,6 +53,7 @@ struct SmoothPaperPlaybackTests {
         reader.onTransition = { event in
             switch event {
             case .willBegin(let turn): started.append(turn.id)
+            case .didResolve: break
             case .didCommit(let turn): if let page = Int(turn.to.unitID) { committed.append(page) }
             case .didSettle(let turn, let completed):
                 #expect(completed)

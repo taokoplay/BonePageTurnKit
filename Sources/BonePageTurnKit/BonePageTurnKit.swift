@@ -188,9 +188,16 @@ public struct PageTransition: Sendable, Equatable {
     }
 }
 
+/// 一笔翻页的四拍事件。宿主按 `transition.id` 配对。
 public enum PageTransitionEvent: Sendable, Equatable {
+    /// 开始翻。以起止页身份建立本次翻页事务。
     case willBegin(PageTransition)
+    /// 翻定了。已决定成功方向，`currentPage` 和绑定令牌仍指向旧页。
+    /// 事务被外部中断时可直接发送 `didSettle(completed: false)`。
+    case didResolve(PageTransition)
+    /// 翻完了。已提交新页并切换 `currentPage`、`readingStatus` 与绑定令牌。
     case didCommit(PageTransition)
+    /// 落定。报告本次事务的成功或取消结果。
     case didSettle(PageTransition, completed: Bool)
 }
 

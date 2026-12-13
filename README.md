@@ -35,7 +35,11 @@
 
 新增启动参数 `--async-styles` 可打开与测试共用的复杂样式异步宿主，追加 `--continuous` 查看连续模式。包括富文本、链接、行内附件、独立图片，以及加载中翻页、字号／主题重排和图片失败重试。新增 11 项真实 UIKit 渲染测试后，该阶段全量 93 项回归通过；新增用例在 ASan 下 11 项通过，配套正式测试为 `AsyncStyledRenderingTests`。延迟模拟任务完成顺序，不能代替原 App CoreText、真实网络与大图解码验收。
 
-仿真 `curl` 的原生拖动支持四角起翻和二维斜拖；手指主要沿翻页轴平移时按整页平翻呈现（不锁纸角），只有明显斜拉才翻起纸角。新增宿主触点输入接口，接入与边界见 [四角跟手仿真](Docs/CornerCurl.md)。 原生四角绘制已使用 Metal 批量提交、触点按刷新合并，统一纸背材质；iPhone 13 Pro 的 Release 测量方法、结果和适用范围见 [性能与材质](Docs/CornerCurlPerformance.md)。
+仿真 `curl` 支持从纸角和页边起拖，折痕随二维触点调整。单页持续拖动时按纸面与触点的距离调节追随速度。横向单页回翻按住时全页按剩余行程定速，抓取点沿翻页轴每秒最多移动十二个页宽，靠近触点时减速贴合。松手后沿最近确认的拖动帧姿态按既有时序收尾，斜向回弹与回翻落平前逐渐收拢折角。同向单页连翻可叠加，新纸面跟随新触点，旧纸面各自沿原轨迹播完。换向和回弹期间保存新手势，等待旧纸面结束再接续。接入和验收详见 [四角跟手仿真](Docs/CornerCurl.md) 与 [性能与材质](Docs/CornerCurlPerformance.md)。
+
+固定正文可开启 `retainsRecentCurlSnapshots`，往返翻页时复用近期已抓取的位图。Reader Demo 在单页文字仿真中启用。测量结果与使用条件见 [真机翻页采样与快照复用](Docs/CornerCurlPerformance.md#真机翻页采样与快照复用)。
+
+单页仿真连滑时，迟到的旧底页帧会被同姿态的透明帧替换，已揭开的正文由下方的新纸面继续显示。见 [快速连滑的旧正文闪回](Docs/CornerCurlPerformance.md#快速连滑的旧正文闪回)。
 
 拱页 `arch` 使用固定材料书脊与圆柱／圆锥可展曲面，按原材料弧长求解圆滑拱面，保持三维纸面的长宽与夹角。正翻弯曲当前页；回翻让上一页沿原书脊展开，当前页保留在下面，取消则收回上一页。斜推时平整区域整体转动，超出材料可达范围的触点连续限位。自由纸边带柔和投影，随抬升变化，落平时淡出。横纵方向沿用原生 Metal 跟手与完整收尾。物理推导、接入和验收范围见 [拱页方向跟随](Docs/ArchDirectionalTurn.md)。
 
@@ -62,13 +66,17 @@ let paged = try container.showPaged(
         pageStore.neighbor(of: identity, direction: direction)
     }
     paged.onTransition = { event in
-        // 只有 didCommit 表示成功；didSettle 包含成功与取消。
-        // 用事件中的不可变 from/to/presentationID 处理进度。
+        // 四拍依次为 willBegin（开始翻）、didResolve（翻定了）、
+        // didCommit（翻完了）、didSettle（落定）。按 transition.id 配对。
+        // 翻定时 currentPage 仍是旧页，可用 to 预加载新页的相邻内容。
+        // 提交后用 didCommit 更新宿主页码，最终结果见 didSettle。
     }
 }
 // 宿主按标准 UIKit containment 挂载 container。
 try paged.turn(.next)
 ```
+
+穷举 `PageTransitionEvent` 的接入方需要添加 `.didResolve` 分支。翻定后的事务若被外部中断，可直接收到取消落定。
 
 `beginInteractiveTurn/updateInteractiveTurn/endInteractiveTurn` 也可供宿主自定义驱动使用。快速重入返回 `interactionInProgress`。覆盖手势沿用旧实现的半屏归一化阈值：进度 0.17、方向速度 500 point/s，快速反向甩动优先取消。
 
@@ -96,13 +104,17 @@ try paged.turn(.next)
 
 仿真和拱页共享现有分页事务。稳定状态保留真实、可交互的正文；动画临时捕获当前／目标展示单元，结束或取消即释放。`PaperRenderingOptions` 默认限制两张原图合计 4,194,304 像素、128 条带；条带、绘图缓冲及宿主内容仍有额外开销。内存告警取消纸张并暂停自动阅读。纸张按视口主轴长度的 17% 或 500 point/s 判定完成，反向快速拖动优先取消；快照失败明确报错。
 
+透明正文的快照使用阅读容器的实际纯色背景。缓存按纸色与采集时的外观核对，匹配后复用。快速拖动与松手使用最新 GPU 帧状态，回归覆盖正反短甩、回弹、连滑和换向。验收流程见 [纸背材质与正文衔接](Docs/CornerCurlPerformance.md)。
+
+单页仿真可在 Reader Demo 的「设置 → 纸张快照」开启「纸背文字」，应用设置后显示翻动页的文字透印。SDK 对应选项为 `PaperRenderingOptions.showsCurlBacksideText`，默认关闭。
+
 当前页异步回填使用请求开始时的 `currentPageBinding`。稳定时可 `replaceCurrentPage(_:expectedBinding:)`；需要等待翻页／暂停结束时使用 `submitCurrentPage(_:expectedBinding:completion:)`。提交不等于安装，最新请求可覆盖旧请求，每项有唯一终态；成功切页后的旧绑定必须被拒绝。替换保持 renderer 不变，只发 `onPageReplacement`，不伪造翻页 commit。完整示例和约定见 [纸张曲面与原位替换](Docs/PaperAndPageReplacement.md)。
 
 ## 通用点击、自动阅读与退出
 
 新增连续可见视图/绑定查询、点击与原生 pan 门禁、四类独立暂停目标，以及分页实时进度、保留意图的变速接口。`--automatic-reader` 示例覆盖外部手势、自动滚屏、定时左右翻阅。完整接入契约见 [连续交互与三种自动阅读](Docs/HostInteractionAndAutomaticReading.md)。Surface 也公开可取消退出协议，最终完成以 `onExitFinalized` 为准。覆盖效果可配置过渡圆角和阴影，见 [覆盖样式](Docs/CoverRendering.md)。
 
-分页可配置 `tapConfiguration = try ReaderTapConfiguration()`，默认前／中／后三区。`shouldHandleTap` 让宿主先消费图片、链接或选区命中；`onCenterTap` 仅发出中心操作通知。内置 tap 等待 pan 失败。过渡中的连续轻点与原生滑动按序排队（上限 32 笔），上一笔完整落定后继续，手指仍按住拖动时仍拒绝第二个事务。仿真／拱页的整页播放采用系统缓入缓出曲线，普通约 360ms、最快连翻约 288ms；手速倍率不低于 0.8，队列深度不再额外压缩时长，避免卷曲中段被跳过。拖动松手保留原有收尾曲线。平移／覆盖保留原来的手速倍率；宿主可开启 `handsOverActiveTransitionOnNewIntent` 立即接管。低层 `beginInteractiveTurn` 仍允许宿主显式接管 curl 收尾，原生手势与 `turn` 不主动截断纸张动画。暂停、挂载和同步回调期间继续拒绝重入。
+分页可配置 `tapConfiguration = try ReaderTapConfiguration()`，默认前／中／后三区。`shouldHandleTap` 让宿主先消费图片、链接或选区命中，`onCenterTap` 通知中心操作。连续翻页可按序保留最多 32 笔。开启 `handsOverActiveTransitionOnNewIntent` 后，就绪的同向单页仿真可以交叠播放。换向、回弹、纹理等待以及其他效果则按序接续。旧动画沿本笔既定时长和曲线完整播放，持有中的手势独占输入。
 
 连续模式提供 `startAutomaticReading(pointsPerSecond:)`、`pauseAutomaticReading()`、`resumeAutomaticReading()`、`stopAutomaticReading(commitPosition:)`。真实 CADisplayLink 推进不会改变窗口令牌；占位、加载、失败、最新内容与未知边界先等待，只有明确 endOfBook 才结束。临时拖动／减速／离屏／后台／外部暂停后恢复原播放意图，用户主动暂停不会被异步结果自动唤醒。显式 restore 停止自动阅读。
 
@@ -196,7 +208,7 @@ submit 不等于 installed：拖动／减速结束、全部暂停原因解除后
 
 ## 快速操作与内存防护
 
-无动画模式支持连续即时翻页；动画效果的重复请求在收尾期间按序排队（上限 32 笔）且不丢弃，宿主可开启 `handsOverActiveTransitionOnNewIntent` 让新一笔立即衔接上一笔终点，获得系统卷页式的连续快速翻页。页面挂载、供给和事件回调期间禁止嵌套翻页，交互结束命令不能绕过挂载阶段。模式切换先加载验证候选，再停止旧容器；宿主退出也会终止准备中的候选。
+无动画模式支持连续即时翻页。动画尚在播放时，相邻翻页请求按序接续。可通过 `handsOverActiveTransitionOnNewIntent` 在同向单页仿真中叠加各笔纸面。页面挂载、供给和事件回调期间禁止嵌套翻页。模式切换先加载验证候选，再停止旧容器，宿主退出时结束准备中的候选。
 
 连续容器在内存告警时释放离屏复用池，保留挂载视图和阅读锚点。库内不使用 try!、强制类型转换、unowned 或 Unsafe 指针；宿主仍需遵守 provider 生命周期、弱捕获和视图所有权约定，并单独管理图片解码、文件任务及缓存预算。
 

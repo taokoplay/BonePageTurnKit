@@ -48,6 +48,54 @@ final class CornerMetalRenderingTests: XCTestCase {
         return UIGraphicsImageRenderer(size: view.bounds.size, format: format).image { _ in view.draw(view.bounds) }
     }
 
+    func testDiagonalFlatteningClearsPaperBackBeforeLastMetalFrame() throws {
+        try XCTSkipUnless(PaperCornerMetalRenderer.isSupported)
+        let size = CGSize(width: 390, height: 844)
+        let rect = CGRect(origin: .zero, size: size)
+        let format = UIGraphicsImageRendererFormat(); format.scale = 1; format.opaque = true
+        func image(_ color: UIColor) throws -> CGImage {
+            try XCTUnwrap(UIGraphicsImageRenderer(size: size, format: format).image { output in
+                color.setFill(); output.fill(rect)
+            }.cgImage)
+        }
+        let current = try image(.systemRed), target = try image(.systemBlue)
+        for direction in [PageTurnDirection.next, .previous] {
+            let previous = direction == .previous
+            let origin = previous ? CGPoint(x: 25, y: 650) : CGPoint(x: 365, y: 180)
+            let to = previous ? CGPoint(x: 300, y: 536) : CGPoint(x: 282, y: 240)
+            var seed = try XCTUnwrap(PaperCornerDrag(size: size, axis: .horizontal, spread: false,
+                inwardSign: previous ? 1 : -1, origin: origin))
+            seed.prefersFlatTurn = true
+            seed.trackPanAngle(to: to)
+            let drag = try XCTUnwrap(seed.moved(to: to, direction: direction))
+            let renderer = try PaperCornerMetalRenderer(current: current, target: target, size: size,
+                axis: .horizontal, spread: false, strips: 128, paperColor: .white, direction: direction,
+                backsideTextOpacity: 0.52)
+            defer { renderer.invalidate() }
+            func frame(_ fraction: CGFloat) throws -> UIImage {
+                let released = drag.released(completed: previous, fraction: fraction, direction: direction, angleIntent: drag)
+                return try renderer.snapshot(released)
+            }
+            let flat = try pixels(frame(1))
+            let nearImage = try frame(0.999)
+            let near = try pixels(nearImage)
+            let middle = try pixels(frame(0.5))
+            func changedFraction(_ other: Pixels) -> Double {
+                let count = stride(from: 0, to: flat.bytes.count, by: 4).reduce(0) { changed, index in
+                    let differs = (0..<3).contains { abs(Int(flat.bytes[index + $0]) - Int(other.bytes[index + $0])) > 12 }
+                    return changed + (differs ? 1 : 0)
+                }
+                return Double(count) / Double(flat.width * flat.height)
+            }
+            XCTAssertGreaterThan(changedFraction(middle), 0.005, "收尾中段保留可见纸背")
+            XCTAssertLessThan(changedFraction(near), 0.0015, "\(direction) 的末帧不能突然消失整块折面")
+            let attachment = XCTAttachment(image: nearImage)
+            attachment.name = "斜折收回-\(direction)-99.9%"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+
     /// 无参数；当前页抓取边的小标记经真实 GPU 绘制后，须落在手指坐标一像素邻域。无返回值。
     func testGPUContactMarkerStaysAtFingerPosition() throws {
         try XCTSkipUnless(PaperCornerMetalRenderer.isSupported)
@@ -482,9 +530,10 @@ final class CornerMetalRenderingTests: XCTestCase {
         attachment.lifetime = .keepAlways; add(attachment)
     }
 
-    /// 无参数；实际 GPU 与软件纸背都须保留移动纸面反折透字，覆盖明暗主题、四角和两轴；逻辑回翻另作逆向整帧对照。返回测试断言。
+    /// 无参数；验证 GPU 与软件的单页纸背文字开关，覆盖明暗主题、四角与两轴。无返回值。
     func testMovingPageBackRetainsMirroredContentForBothEdgesAndAxes() throws {
         try XCTSkipUnless(PaperCornerMetalRenderer.isSupported)
+        let withBacksideText = PaperRenderingOptions(showsCurlBacksideText: true)
         for dark in [false, true] {
             let color = dark ? UIColor(red: 0.105, green: 0.125, blue: 0.12, alpha: 1)
                 : UIColor(red: 0.97, green: 0.955, blue: 0.92, alpha: 1)
@@ -517,12 +566,17 @@ final class CornerMetalRenderingTests: XCTestCase {
                         let direction = PageTurnDirection.next
                         let physicalSpine: PageSpinePlacement = fromMaximum ? .minimum : .maximum
                         let gpu = try PaperTransitionView(currentView: written, targetView: target,
-                            effect: .curl, direction: direction, spine: physicalSpine, options: .standard, axis: axis, cornerDriven: true)
+                            effect: .curl, direction: direction, spine: physicalSpine, options: withBacksideText, axis: axis, cornerDriven: true)
                         let empty = try PaperTransitionView(currentView: blank, targetView: target,
                             effect: .curl, direction: direction, spine: physicalSpine, options: .standard, axis: axis, cornerDriven: true)
                         let reference = try PaperTransitionView(currentView: written, targetView: target,
+                            effect: .curl, direction: direction, spine: physicalSpine, options: withBacksideText, axis: axis)
+                        let opaqueGPU = try PaperTransitionView(currentView: written, targetView: target,
+                            effect: .curl, direction: direction, spine: physicalSpine, options: .standard, axis: axis, cornerDriven: true)
+                        let opaqueReference = try PaperTransitionView(currentView: written, targetView: target,
                             effect: .curl, direction: direction, spine: physicalSpine, options: .standard, axis: axis)
-                        defer { gpu.invalidateResources(); empty.invalidateResources(); reference.invalidateResources() }
+                        let papers = [gpu, empty, reference, opaqueGPU, opaqueReference]
+                        defer { papers.forEach { $0.invalidateResources() } }
                         /// - Parameters: primary: 翻页轴坐标；cross: 横轴坐标。返回当前方向的画布点。
                         func point(_ primary: CGFloat, _ cross: CGFloat) -> CGPoint {
                             axis == .horizontal ? CGPoint(x: primary, y: cross) : CGPoint(x: cross, y: primary)
@@ -540,11 +594,17 @@ final class CornerMetalRenderingTests: XCTestCase {
                         path.closeSubpath()
                         let inverse = plane.transform.inverted()
                         let sampleBounds = path.boundingBoxOfPath.intersection(bounds.insetBy(dx: 2, dy: 2)).integral
-                        for paper in [gpu, empty, reference] { paper.update(progress: drag.progress, cornerDrag: drag) }
+                        for paper in papers { paper.update(progress: drag.progress, cornerDrag: drag) }
                         let gpuImage = try XCTUnwrap(gpu.cornerGPUImage())
                         let base = try pixels(XCTUnwrap(empty.cornerGPUImage()))
-                        let results = [("GPU", try pixels(gpuImage)), ("software", try pixels(software(reference)))]
-                        for (renderer, raster) in results {
+                        let opaqueGPUImage = try XCTUnwrap(opaqueGPU.cornerGPUImage())
+                        let results = [
+                            ("GPU", true, try pixels(gpuImage)),
+                            ("software", true, try pixels(software(reference))),
+                            ("GPU", false, try pixels(opaqueGPUImage)),
+                            ("software", false, try pixels(software(opaqueReference)))
+                        ]
+                        for (renderer, showsText, raster) in results {
                             var inkCount = 0, inkHits = 0, inkStrength = 0, paperCount = 0, paperStrength = 0
                             for y in Int(sampleBounds.minY)..<Int(sampleBounds.maxY) {
                                 for x in Int(sampleBounds.minX)..<Int(sampleBounds.maxX) {
@@ -563,15 +623,25 @@ final class CornerMetalRenderingTests: XCTestCase {
                                     }
                                 }
                             }
-                            let context = "\(renderer)/\(dark)/\(axis)/\(direction)/\(farCross)"
+                            let context = "\(renderer)/\(showsText)/\(dark)/\(axis)/\(direction)/\(farCross)"
                             XCTAssertGreaterThan(inkCount, 12, context); XCTAssertGreaterThan(paperCount, 40, context)
-                            XCTAssertGreaterThan(Double(inkStrength) / Double(max(1, inkCount)), 18, "\(context)：当前页文字须在纸背可见")
-                            XCTAssertGreaterThan(Double(inkHits) / Double(max(1, inkCount)), 0.75, "\(context)：纹理须随纸面反折，不能多翻一次 UV 或采错页")
+                            if showsText {
+                                XCTAssertGreaterThan(Double(inkStrength) / Double(max(1, inkCount)), 18, "\(context)：翻动页文字应在纸背可见")
+                                XCTAssertGreaterThan(Double(inkHits) / Double(max(1, inkCount)), 0.75, "\(context)：纹理应随纸面翻转")
+                            } else {
+                                XCTAssertEqual(inkHits, 0, "\(context)：关闭时使用纯纸背色")
+                                XCTAssertLessThan(Double(inkStrength) / Double(max(1, inkCount)), 3, context)
+                            }
                             XCTAssertLessThan(Double(paperStrength) / Double(max(1, paperCount)), 3, "\(context)：空白纸背底色须统一")
                         }
                         let attachment = XCTAttachment(image: gpuImage)
                         attachment.name = "back-content-\(dark ? "dark" : "light")-\(axis)-\(fromMaximum ? "maximum" : "minimum")-\(farCross ? "far" : "near")"
                         attachment.lifetime = .keepAlways; add(attachment)
+                        if axis == .horizontal, fromMaximum, farCross, !dark {
+                            let opaqueAttachment = XCTAttachment(image: opaqueGPUImage)
+                            opaqueAttachment.name = "back-content-disabled-light-horizontal"
+                            opaqueAttachment.lifetime = .keepAlways; add(opaqueAttachment)
+                        }
                     }
                 }
             }

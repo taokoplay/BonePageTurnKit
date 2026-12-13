@@ -233,6 +233,8 @@ final class CoverDecorationTests: XCTestCase {
                 reader.pageProvider = { _, _ in .page(target) }
                 reader.onTransition = { [weak reader] event in
                     if case .willBegin = event { return }
+                    // 翻定发生在动画起播前，真实页面与装饰尚未恢复；只有提交与落定要求已恢复。
+                    if case .didResolve = event { return }
                     terminalEvents += 1
                     XCTAssertNil(reader?.activeCoverDecoration)
                     self.assertOriginalStyle(original)

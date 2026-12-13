@@ -161,6 +161,33 @@ final class RapidPaperTapQueueTests: XCTestCase {
         XCTAssertNil(reader.activePaperView)
     }
 
+    func testRapidSingleCurlPansWaitForTheCurrentPaperToSettleInOrder() throws {
+        let reader = try reader(effect: .curl)
+        defer { reader.invalidate() }
+        reader.handsOverActiveTransitionOnNewIntent = true
+        var committed: [String] = []
+        reader.onTransition = { event in
+            if case .didCommit(let transition) = event { committed.append(transition.to.unitID) }
+        }
+        XCTAssertTrue(try reader.beginInteractiveTurn(.next, at: CGPoint(x: 300, y: 245)))
+        reader.updateInteractiveTurn(to: CGPoint(x: 160, y: 215))
+        reader.endInteractiveTurn(velocity: 1_900)
+        let first = try XCTUnwrap(reader.activeTransitionID)
+        for direction in [PageTurnDirection.next, .next, .previous] {
+            XCTAssertTrue(try reader.turn(direction, animated: true, fromPan: true))
+            XCTAssertEqual(reader.activeTransitionID, first, "收尾中的纸面保持为唯一活动事务")
+            XCTAssertEqual(reader.ghostReleaseCount, 0)
+            XCTAssertTrue(committed.isEmpty)
+        }
+        for _ in 0..<400 {
+            reader.advancePaperAnimation(elapsed: 1.0 / 60.0)
+            XCTAssertEqual(reader.ghostReleaseCount, 0, "连滑每一笔必须独立合成")
+        }
+        XCTAssertEqual(committed, ["3", "4", "5", "4"])
+        XCTAssertEqual(reader.currentPage.identity.unitID, "4")
+        XCTAssertFalse(reader.isTransitioning)
+    }
+
     /// 无参数；取消等中断会连同幽灵层一起清理，不留悬挂视图。无返回值。
     func testGhostReleaseTeardownOnCancel() throws {
         let reader = try reader(effect: .curl)
@@ -201,6 +228,40 @@ final class RapidPaperTapQueueTests: XCTestCase {
         XCTAssertEqual(reader.currentPage.identity.unitID, "4")
         XCTAssertEqual(committed, [3, 4])
         XCTAssertNil(reader.activePaperView)
+    }
+    func testCompletedBackwardSheetKeepsItsPlaceAndCountsAgainstCapacity() throws {
+        let reader = try reader(effect: .curl, initial: 6)
+        defer { reader.invalidate() }
+        reader.handsOverActiveTransitionOnNewIntent = true
+        XCTAssertTrue(try reader.turn(.previous))
+        let oldest = try XCTUnwrap(reader.activePaperView)
+        for _ in 0..<3 { XCTAssertTrue(try reader.turn(.previous)) }
+        let latest = try XCTUnwrap(reader.activePaperView)
+        let layers = reader.view.subviews.compactMap { $0 as? PaperTransitionView }
+        XCTAssertEqual(layers.count, 4)
+        XCTAssertTrue(layers.first === oldest && layers.last === latest)
+        for _ in 0..<60 { reader.advancePaperAnimation(elapsed: 1.0 / 60) }
+        XCTAssertEqual(reader.currentPage.identity.unitID, "2")
+        XCTAssertEqual(oldest.progress, 0)
+        XCTAssertEqual(latest.progress, 1)
+        XCTAssertEqual(reader.ghostReleaseCount, 4)
+        XCTAssertNil(reader.activePaperView)
+        XCTAssertTrue(oldest.hasResources && latest.hasResources)
+
+        XCTAssertTrue(try reader.turn(.previous))
+        XCTAssertNil(reader.activePaperView)
+        XCTAssertTrue(try reader.turn(.next))
+        XCTAssertNil(reader.activePaperView)
+        reader.advanceGhostReleases(elapsed: 1.0 / 60)
+        XCTAssertGreaterThan(oldest.progress, 0)
+        XCTAssertEqual(latest.progress, 1)
+        for _ in 0..<60 { reader.advanceGhostReleases(elapsed: 1.0 / 60) }
+        XCTAssertEqual(reader.ghostReleaseCount, 0)
+        XCTAssertNil(oldest.superview)
+        XCTAssertNil(latest.superview)
+        XCTAssertNotNil(reader.activePaperView)
+        finish(reader)
+        XCTAssertEqual(reader.currentPage.identity.unitID, "2")
     }
 }
 #endif
