@@ -406,10 +406,69 @@ final class FlatEdgeTurnTests: XCTestCase {
         pan.origin = CGPoint(x: 20, y: 240)
         pan.sampleVelocity = CGPoint(x: 900, y: 180)
         send(pan, to: reader, state: .began, translation: CGPoint(x: 12, y: 2))
+        let pickup = try XCTUnwrap(reader.activePaperView?.cornerDrag)
+        XCTAssertFalse(pickup.prefersFlatTurn, "短斜拖起手时应立即采用二维触点")
+        XCTAssertEqual(pickup.gripPosition.y, 242, accuracy: 1e-6)
         send(pan, to: reader, state: .changed, translation: CGPoint(x: 180, y: 18))
         let input = try XCTUnwrap(reader.activePaperView?.cornerDrag)
         XCTAssertFalse(input.prefersFlatTurn)
         XCTAssertEqual(input.gripPosition.y, 258, accuracy: 1e-6)
+    }
+
+    func testMovingPreviousFramesKeepTheInitialSlantUntilTheChaseApproachesTheTouch() async throws {
+        try XCTSkipUnless(PaperCornerMetalRenderer.isSupported)
+        let reader = try reader()
+        reader.usesDisplayLinkForPaperAnimation = true
+        reader.handsOverActiveTransitionOnNewIntent = true
+        let window = UIWindow(frame: reader.view.bounds)
+        window.rootViewController = reader; window.makeKeyAndVisible()
+        defer { reader.invalidate(); window.isHidden = true; window.rootViewController = nil }
+        let pan = PanSample()
+        pan.origin = CGPoint(x: 276, y: 240)
+        pan.sampleVelocity = CGPoint(x: 900, y: -375)
+        send(pan, to: reader, state: .began, translation: CGPoint(x: 12, y: -5))
+        let paper = try XCTUnwrap(reader.activePaperView)
+        var first: PaperCornerDrag?
+        for _ in 0..<500 {
+            if let shown = paper.submittedCornerDrag,
+               let material = shown.foldingPresentation(direction: .previous, size: shown.canvasSize, spread: false),
+               material.progress < 1 - 1e-6 {
+                first = material
+                break
+            }
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        let material = try XCTUnwrap(first, "必须提交可见中间姿态")
+        XCTAssertLessThan(material.gripPosition.x, pan.origin.x + 12 - 60, "角度证据须来自追到指尖前")
+        XCTAssertLessThan(material.gripPosition.y, pan.origin.y - 4, "首段按向上起手倾斜")
+        let back = try XCTUnwrap(PaperCornerCurlGeometry.patches(for: material, stripCount: 64).last { $0.back })
+        XCTAssertGreaterThan(abs(back.transform.b), 0.012, "实际折面首段必须可见斜度")
+
+        let movement = CGPoint(x: 30, y: -12.5)
+        let finger = CGPoint(x: pan.origin.x + movement.x, y: pan.origin.y + movement.y)
+        send(pan, to: reader, state: .changed, translation: movement)
+        var lastFrame = paper.nativeCornerSubmittedFrameCount
+        var midSlopes: [CGFloat] = []
+        var reachedFinger = false
+        for _ in 0..<500 {
+            let frame = paper.nativeCornerSubmittedFrameCount
+            if frame != lastFrame, let shown = paper.submittedCornerDrag {
+                lastFrame = frame
+                let fold = try XCTUnwrap(shown.foldingPresentation(direction: .previous, size: shown.canvasSize, spread: false))
+                if (0.30...0.68).contains(1 - fold.progress) {
+                    let patch = try XCTUnwrap(PaperCornerCurlGeometry.patches(for: fold, stripCount: 64).last { $0.back })
+                    midSlopes.append(patch.transform.b)
+                }
+                if hypot(shown.gripPosition.x - finger.x, shown.gripPosition.y - finger.y) < 0.1 {
+                    reachedFinger = true
+                    break
+                }
+            }
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        XCTAssertFalse(midSlopes.isEmpty, "须取样接近指尖前的 Metal 提交姿态")
+        XCTAssertTrue(midSlopes.allSatisfy { $0 < -0.17 }, "追手中段持续向上斜卷，实测 \(midSlopes)")
+        XCTAssertTrue(reachedFinger, "斜向追手最终要贴到最新触点")
     }
 
     func testDisplayedPreviousPaperFollowsAngleRetargeting() async throws {

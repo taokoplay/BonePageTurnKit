@@ -30,11 +30,15 @@ struct PaperCornerDrag: Equatable {
     /// 曾按整边抓取的手势转向后仍保留原抓取高度，避免突然重新锚定到纸角。
     private var preservesGrabHeight = false
 
-    /// 小幅手抖保持平翻；越过该距离后，本次手势持续采用真实二维触点。
-    mutating func trackPanAngle(to point: CGPoint) {
+    /// 起手角只用于内置单页手势的首段卷起。实际触点继续决定最后的跟手姿态。
+    private(set) var pickupCrossSlope: CGFloat?
+
+    /// 小幅手抖维持平翻。明确的起手方向或后续横跨位移开始二维跟手。
+    mutating func trackPanAngle(to point: CGPoint, pickupCrossSlope: CGFloat? = nil) {
         guard prefersFlatTurn, point.x.isFinite, point.y.isFinite else { return }
         let cross = axis == .horizontal ? point.y - origin.y : point.x - origin.x
-        if abs(cross) > 8 { prefersFlatTurn = false }
+        self.pickupCrossSlope = pickupCrossSlope
+        if pickupCrossSlope != nil || abs(cross) > 8 { prefersFlatTurn = false }
     }
 
     var length: CGFloat { axis == .horizontal ? page.width : page.height }
@@ -133,6 +137,7 @@ struct PaperCornerDrag: Equatable {
                 inwardSign: -inwardSign, origin: reflected) else { return nil }
             material.prefersFlatTurn = prefersFlatTurn
             material.preservesGrabHeight = preservesGrabHeight
+            material.pickupCrossSlope = pickupCrossSlope
             guard let folded = material.moved(to: point) else { return nil }
             return folded.interactivePresentation(direction: .previous, size: canvasSize, spread: page.size != canvasSize)
         }
@@ -279,6 +284,7 @@ struct PaperCornerDrag: Equatable {
             inwardSign: -inwardSign, origin: reflectedOrigin) else { return nil }
         folding.prefersFlatTurn = prefersFlatTurn
         folding.preservesGrabHeight = preservesGrabHeight
+        folding.pickupCrossSlope = pickupCrossSlope
         guard hasContact else { return folding.released(completed: true, fraction: 1) }
         return folding.moved(to: gripPosition)
     }
@@ -295,6 +301,7 @@ struct PaperCornerDrag: Equatable {
             inwardSign: -inwardSign, origin: reflectedOrigin) else { return nil }
         seed.prefersFlatTurn = prefersFlatTurn
         seed.preservesGrabHeight = preservesGrabHeight
+        seed.pickupCrossSlope = pickupCrossSlope
         guard var input = seed.moved(to: gripPosition) else { return nil }
         input.translation = CGPoint(x: gripPosition.x - input.gripOrigin.x, y: gripPosition.y - input.gripOrigin.y)
         return input

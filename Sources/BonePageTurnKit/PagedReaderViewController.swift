@@ -299,6 +299,7 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
         let id = UUID()
         let direction: PageTurnDirection
         let origin: CGPoint
+        let pickupCrossSlope: CGFloat?
         var location: CGPoint
         var releaseVelocity: CGFloat?
     }
@@ -1031,7 +1032,7 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
     }
 
     /// 触点驱动实际纸面，内置仿真手势独立保存松手使用的行程进度。
-    private func updateInteractiveTurn(to point: CGPoint, nativePan: Bool) {
+    private func updateInteractiveTurn(to point: CGPoint, nativePan: Bool, pickupCrossSlope: CGFloat? = nil) {
         guard isActive, !deliveringEvents, !requestingPage, !mountingPage, !notifyingAutomaticState,
               !isSettling, var drag = pending?.cornerDrag,
               let direction = pending?.transition.direction else { return }
@@ -1040,7 +1041,7 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
         if nativePan, drag.effect == .curl {
             guard let progress = CurlPanMotion.progress(touch: local, drag: drag) else { return }
             panProgress = progress
-            drag.trackPanAngle(to: local)
+            drag.trackPanAngle(to: local, pickupCrossSlope: pickupCrossSlope)
         }
         guard let moved = drag.moved(to: local, direction: direction) else { return }
         // 宿主直接驱动的回翻沿用其提供的绝对触点及斜向偏向。
@@ -1241,8 +1242,11 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
         switch pan.state {
         case .began:
             let startsCurl = paperEffect == .curl
-            let curlMotion = abs(position) >= 4 || velocity == 0 ? position : velocity
+            let initialSwipe = abs(position) >= 4 || velocity == 0 ? translation : speed
+            let curlMotion = axis == .horizontal ? initialSwipe.x : initialSwipe.y
             if startsCurl, !curlMotion.isFinite || curlMotion == 0 { return }
+            let pickupCrossSlope = startsCurl && configuration.layout == .single
+                ? CurlPanMotion.pickupCrossSlope(initialSwipe, axis: axis) : nil
             if startsCurl, configuration.layout == .single, handsOverActiveTransitionOnNewIntent,
                !UIAccessibility.isReduceMotionEnabled {
                 guard !interactiveDragActive else { return }
@@ -1251,7 +1255,7 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
                                      y: min(view.bounds.maxY, max(view.bounds.minY, location.y - translation.y)))
                 let direction: PageTurnDirection = curlMotion * forwardSign > 0 ? .next : .previous
                 let touch = CGPoint(x: origin.x + translation.x, y: origin.y + translation.y)
-                let input = QueuedCurlPan(direction: direction, origin: origin, location: touch)
+                let input = QueuedCurlPan(direction: direction, origin: origin, pickupCrossSlope: pickupCrossSlope, location: touch)
                 do {
                     if pending != nil || !ghostReleases.isEmpty || !queuedDiscreteTurns.isEmpty {
                         try validateQueuedTurnStart()
@@ -1303,7 +1307,7 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
                     let physical = motion == 0 ? (primaryOrigin < extent / 2 ? CGFloat(1) : -1) : motion
                     if try beginInteractiveTurn(physical * forwardSign > 0 ? .next : .previous,
                                                 at: origin, prefersFlatTurn: startsCurl, nativePan: startsCurl) {
-                        updateInteractiveTurn(to: location, nativePan: true)
+                        updateInteractiveTurn(to: location, nativePan: true, pickupCrossSlope: pickupCrossSlope)
                     }
                 } else { _ = try beginInteractiveTurn(velocity * forwardSign > 0 ? .next : .previous) }
             } catch { pan.isEnabled = false; pan.isEnabled = isActive && suspensionReasons.isEmpty }
@@ -1373,7 +1377,7 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
     private func startCurlPan(_ input: QueuedCurlPan) throws {
         guard try beginInteractiveTurn(input.direction, at: input.origin, prefersFlatTurn: true, nativePan: true) else { return }
         let id = pending?.transition.id
-        updateInteractiveTurn(to: input.location, nativePan: true)
+        updateInteractiveTurn(to: input.location, nativePan: true, pickupCrossSlope: input.pickupCrossSlope)
         if let velocity = input.releaseVelocity, pending?.transition.id == id {
             endInteractiveTurn(velocity: velocity)
         }

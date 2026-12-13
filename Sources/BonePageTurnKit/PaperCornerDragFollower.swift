@@ -13,6 +13,7 @@ struct PaperCornerDragFollower {
     private static let standardGripWidthsPerSecond: CGFloat = 2
     private static let maximumReturningGripWidthsPerSecond: CGFloat = 4
     private static let returningFollowRate: TimeInterval = 3.0
+    private static let returningAngleBlendFraction: CGFloat = 0.25
 
     private let direction: PageTurnDirection
     private(set) var current: PaperCornerDrag?
@@ -24,6 +25,8 @@ struct PaperCornerDragFollower {
     private var leadingFraction: CGFloat = 0
     private var followsTouch = false
     private var isShortGripApproach = false
+    private var returningAngleStartOffset: CGFloat = 0
+    private var hasReachedTouch = false
 
     /// - Parameter direction: 本次翻页的逻辑方向。
     init(direction: PageTurnDirection = .next) {
@@ -36,17 +39,21 @@ struct PaperCornerDragFollower {
     /// - Returns: 无返回值；同一手势只改变目标，不移动当前纸面，也不重播过时触点。
     mutating func update(_ drag: PaperCornerDrag, followsTouch: Bool) {
         let wasChasingTouch = self.followsTouch && !isSettled
+        let wasAtTouch = self.followsTouch && isSettled && target?.hasContact == true
         let unchanged = self.followsTouch == followsTouch && target == drag
         target = drag; self.followsTouch = followsTouch
         guard followsTouch, let previous = current,
               previous.page == drag.page, previous.axis == drag.axis,
               previous.origin == drag.origin, previous.inwardSign == drag.inwardSign else {
             isShortGripApproach = false
+            returningAngleStartOffset = 0
+            hasReachedTouch = false
             duration = Self.animationDuration
             leadingDuration = 0; leadingFraction = 0
             current = drag; start = drag; elapsed = duration; return
         }
         guard !unchanged else { return }
+        hasReachedTouch = hasReachedTouch || wasAtTouch
         let horizontalGap = abs(drag.gripPosition.x - previous.gripPosition.x)
         let speedLimit = horizontalGripSpeedLimit(for: drag, remainingDistance: horizontalGap)
         // 轻拖按触点移动量判断，回翻先将材料原点镜像回触点坐标。
@@ -55,6 +62,12 @@ struct PaperCornerDragFollower {
         let continuingShortApproach = wasChasingTouch && isShortGripApproach
         let remaining = duration - max(0, elapsed - leadingDuration)
         start = previous; elapsed = 0
+        returningAngleStartOffset = 0
+        if let guided = guidedReturnPose(for: drag, at: previous.gripPosition) {
+            returningAngleStartOffset = drag.axis == .horizontal
+                ? previous.gripPosition.y - guided.gripPosition.y
+                : previous.gripPosition.x - guided.gripPosition.x
+        }
         duration = Self.animationDuration
         leadingDuration = 0; leadingFraction = 0
         isShortGripApproach = speedLimit != nil && (continuingShortApproach || previous.progress == initialProgress)
@@ -98,6 +111,27 @@ struct PaperCornerDragFollower {
         return distanceToEdge <= width * Self.edgeGripBandFraction ? usualLimit : nil
     }
 
+    /// - Parameters: drag: 当前目标的材料姿态。point: 追随曲线计算出的抓取位置。
+    /// - Returns: 首次回翻追手时的斜向姿态。最后四分之一页宽平滑交回实际触点。
+    private func guidedReturnPose(for drag: PaperCornerDrag, at point: CGPoint) -> PaperCornerDrag? {
+        guard direction == .previous, !hasReachedTouch, let slope = drag.pickupCrossSlope else { return nil }
+        let horizontal = drag.axis == .horizontal
+        let origin = drag.gripOrigin
+        let target = drag.gripPosition
+        let primary = horizontal ? point.x : point.y
+        let targetPrimary = horizontal ? target.x : target.y
+        let remaining = abs(targetPrimary - primary)
+        let unit = min(1, remaining / (drag.length * Self.returningAngleBlendFraction))
+        let weight = unit * unit * (3 - 2 * unit)
+        let pull = (primary - (horizontal ? origin.x : origin.y)) * drag.inwardSign
+        let extent = horizontal ? drag.page.height : drag.page.width
+        let offset = min(extent, max(-extent, max(0, pull) * slope))
+        let targetCross = horizontal ? target.y : target.x
+        let guidedCross = (horizontal ? origin.y : origin.x) + offset
+        let cross = targetCross + (guidedCross - targetCross) * weight
+        return drag.moved(to: horizontal ? CGPoint(x: primary, y: cross) : CGPoint(x: cross, y: primary))
+    }
+
     /// - Parameter elapsed: 可见帧间隔秒数。非法值忽略，单帧推进受帧时间预算约束。
     /// - Returns: 无返回值；沿用既有三次 ease-out，从当前姿态经过中间帧准确到达目标。
     mutating func advance(elapsed: TimeInterval) {
@@ -117,8 +151,27 @@ struct PaperCornerDragFollower {
             let remainder = 1 - t
             fraction = 1 - (1 - leadingFraction) * remainder * remainder * remainder
         }
-        let point = CGPoint(x: start.gripPosition.x + (target.gripPosition.x - start.gripPosition.x) * fraction,
+        var point = CGPoint(x: start.gripPosition.x + (target.gripPosition.x - start.gripPosition.x) * fraction,
                             y: start.gripPosition.y + (target.gripPosition.y - start.gripPosition.y) * fraction)
+        if let guided = guidedReturnPose(for: target, at: point) {
+            guard abs(returningAngleStartOffset) > 1e-6 else { current = guided; return }
+            // 重定向从上帧实际姿态起步。与新目标曲线的差值在本段内收敛。
+            let correction = returningAngleStartOffset * (1 - fraction) * (1 - fraction)
+            point = guided.gripPosition
+            if target.axis == .horizontal { point.y += correction }
+            else { point.x += correction }
+        } else if direction == .next, start.progress == 0, let slope = target.pickupCrossSlope {
+            let horizontal = target.axis == .horizontal
+            let origin = target.gripOrigin
+            let pull = (horizontal ? point.x - origin.x : point.y - origin.y) * target.inwardSign
+            // 从材料平面展开的距离决定首段斜移。两端的摆动都随材料平滑归零。
+            let travel = max(0, min(pull, 2 * target.length - pull))
+            let crossExtent = horizontal ? target.page.height : target.page.width
+            let cross = min(crossExtent, max(-crossExtent, travel * slope))
+            let weight = (1 - fraction) * (1 - fraction)
+            if horizontal { point.y += (origin.y + cross - point.y) * weight }
+            else { point.x += (origin.x + cross - point.x) * weight }
+        }
         current = target.moved(to: point) ?? current
     }
 
@@ -128,6 +181,8 @@ struct PaperCornerDragFollower {
         duration = Self.animationDuration
         leadingDuration = 0; leadingFraction = 0
         isShortGripApproach = false
+        returningAngleStartOffset = 0
+        hasReachedTouch = false
     }
 }
 #endif

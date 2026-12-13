@@ -13,6 +13,16 @@ enum CurlPanMotion {
         return min(1, max(0, distance * drag.inwardSign / (2 * drag.length)))
     }
 
+    /// - Parameters: vector: 起手位移或速度。axis: 翻页轴。
+    /// - Returns: 每点主轴行程对应的有符号横跨距离。忽略小于约 7° 的起手抖动。
+    static func pickupCrossSlope(_ vector: CGPoint, axis: PageTurnAxis) -> CGFloat? {
+        let primary = abs(axis == .horizontal ? vector.x : vector.y)
+        let cross = axis == .horizontal ? vector.y : vector.x
+        guard primary.isFinite, primary > 0, cross.isFinite else { return nil }
+        let slope = cross / primary
+        return slope.isFinite && abs(slope) > 0.125 ? slope : nil
+    }
+
     /// - Parameters: vector: 自起点的位移或瞬时速度；axis: 翻页轴。
     /// - Returns: 带主轴符号的行程或速度。斜向最多按 45° 补偿，纯横跨轴移动为零。
     static func travel(_ vector: CGPoint, axis: PageTurnAxis) -> CGFloat {
