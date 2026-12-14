@@ -5,6 +5,8 @@ public enum PageTurnEffect: Sendable, Equatable {
     case none, slide, cover, curl, arch
     /// 整页 GPU 效果：距离场／网格动画由 Metal 片段着色器完成，共用统一渲染器。
     case burn, glitch, fold, shatter, inkwash, icecrack, wave
+    /// 横向立体纸页。按单页或中央双页布局绕书脊翻动有正反面的纸张。
+    case bookTurn
 }
 public enum PageTurnAxis: Sendable, Equatable { case horizontal, vertical }
 public enum PageTurnDirection: Sendable, Hashable { case previous, next }
@@ -92,6 +94,7 @@ public struct PageTurnConfiguration: Sendable, Equatable {
         .paged(effect: .icecrack, axis: .vertical),
         .paged(effect: .wave, axis: .horizontal),
         .paged(effect: .wave, axis: .vertical),
+        .paged(effect: .bookTurn, axis: .horizontal),
         .continuous(axis: .vertical)
     ]
 
@@ -103,6 +106,8 @@ public struct PageTurnConfiguration: Sendable, Equatable {
         switch presentation {
         case .paged(effect: .curl, axis: _), .paged(effect: .arch, axis: _):
             return layout == .spread ? [.automatic, .center] : [.automatic, .minimum, .maximum]
+        case .paged(effect: .bookTurn, axis: _):
+            return layout == .spread ? [.automatic, .center] : [.automatic]
         case .continuous: return layout == .single ? [.automatic] : []
         default: return [.automatic]
         }
@@ -111,7 +116,7 @@ public struct PageTurnConfiguration: Sendable, Equatable {
     /// automatic 在双页纸张中表示中央；横向单页 RTL 表示最大端，其余表示最小端。
     public var resolvedSpine: PageSpinePlacement {
         if spine != .automatic { return spine }
-        if case .paged(let effect, let axis) = presentation, effect == .curl || effect == .arch {
+        if case .paged(let effect, let axis) = presentation, effect == .curl || effect == .arch || effect == .bookTurn {
             if layout == .spread { return .center }
             return axis == .horizontal && readingOrder == .rightToLeft ? .maximum : .minimum
         }

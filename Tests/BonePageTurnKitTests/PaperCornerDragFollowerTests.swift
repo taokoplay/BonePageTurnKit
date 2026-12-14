@@ -283,7 +283,7 @@ final class PaperCornerDragFollowerTests: XCTestCase {
                         baselineSeed.prefersFlatTurn = false
                         let baselineInput = try XCTUnwrap(baselineSeed.moved(to: finger, direction: direction))
                         let baselineTarget = try XCTUnwrap(baselineInput.foldingPresentation(direction: direction, size: size, spread: false))
-                        seed.trackPanAngle(to: finger, pickupCrossSlope: cross / 12)
+                        seed.trackPanAngle(to: finger, pickupCrossSlope: CurlPanMotion.pickupCrossSlope(point(sign * 12, cross), axis: axis))
                         let input = try XCTUnwrap(seed.moved(to: finger, direction: direction))
                         let target = try XCTUnwrap(input.foldingPresentation(direction: direction, size: size, spread: false))
                         let sample = "\(axis) \(direction) \(sign) \(cross)"
@@ -333,10 +333,11 @@ final class PaperCornerDragFollowerTests: XCTestCase {
                     var midAngles: [CGFloat] = []
                     var finger = origin
                     var target = start
+                    let slope = CurlPanMotion.pickupCrossSlope(CGPoint(x: inwardSign * 12, y: crossSign * 5), axis: .horizontal)
                     for tick in 0..<refreshRate {
                         let along = min(36, 12 + CGFloat(tick) * 240 * step)
                         finger = CGPoint(x: origin.x + along * inwardSign, y: origin.y + along * crossSign * (5.0 / 12))
-                        seed.trackPanAngle(to: finger, pickupCrossSlope: crossSign * (5.0 / 12))
+                        seed.trackPanAngle(to: finger, pickupCrossSlope: slope)
                         let input = try XCTUnwrap(seed.moved(to: finger, direction: .previous))
                         target = try XCTUnwrap(input.foldingPresentation(direction: .previous, size: size, spread: false))
                         let previous = follower.current
@@ -371,6 +372,56 @@ final class PaperCornerDragFollowerTests: XCTestCase {
                 }
             }
         }
+    }
+
+    func testPickupResponseSoftensTheFoldAtTheSameTravelAndReachesTheSameTouch() throws {
+        let swipe = CGPoint(x: 12, y: -5)
+        let rawSlope = swipe.y / swipe.x
+        let response = try XCTUnwrap(CurlPanMotion.pickupCrossSlope(swipe, axis: .horizontal))
+        XCTAssertEqual(response, rawSlope * 0.85, accuracy: 1e-9)
+        XCTAssertNil(CurlPanMotion.pickupCrossSlope(CGPoint(x: 12, y: 1), axis: .horizontal))
+        XCTAssertNotNil(CurlPanMotion.pickupCrossSlope(CGPoint(x: 12, y: 1.6), axis: .horizontal))
+
+        let size = CGSize(width: 390, height: 844)
+        let finger = CGPoint(x: 348, y: 407)
+        var seed = try XCTUnwrap(PaperCornerDrag(size: size, axis: .horizontal, spread: false,
+                                                inwardSign: 1, origin: CGPoint(x: 312, y: 422)))
+        seed.prefersFlatTurn = true
+        let start = try XCTUnwrap(seed.foldingPresentation(direction: .previous, size: size, spread: false))
+        func target(for slope: CGFloat) throws -> PaperCornerDrag {
+            var drag = seed
+            drag.trackPanAngle(to: finger, pickupCrossSlope: slope)
+            let input = try XCTUnwrap(drag.moved(to: finger, direction: .previous))
+            return try XCTUnwrap(input.foldingPresentation(direction: .previous, size: size, spread: false))
+        }
+        func foldAngle(_ pose: PaperCornerDrag) throws -> CGFloat {
+            let back = try XCTUnwrap(PaperCornerCurlGeometry.patches(for: pose, stripCount: 32).last { $0.back })
+            return asin(min(1, abs(back.transform.b))) * 90 / .pi
+        }
+
+        var original = PaperCornerDragFollower(direction: .previous)
+        original.update(start, followsTouch: true)
+        var softened = original
+        original.update(try target(for: rawSlope), followsTouch: true)
+        softened.update(try target(for: response), followsTouch: true)
+        var sampledMidFold = false
+        for _ in 0..<120 {
+            original.advance(elapsed: 1.0 / 120)
+            softened.advance(elapsed: 1.0 / 120)
+            let originalPose = try XCTUnwrap(original.current)
+            let softenedPose = try XCTUnwrap(softened.current)
+            XCTAssertEqual(originalPose.gripPosition.x, softenedPose.gripPosition.x, accuracy: 1e-6)
+            if !sampledMidFold, (0.23...0.31).contains(softenedPose.progress) {
+                XCTAssertEqual(try foldAngle(originalPose), 22.62, accuracy: 0.1)
+                XCTAssertEqual(try foldAngle(softenedPose), 19.50, accuracy: 0.1)
+                sampledMidFold = true
+            }
+            if original.isSettled && softened.isSettled { break }
+        }
+        XCTAssertTrue(sampledMidFold)
+        XCTAssertTrue(original.isSettled && softened.isSettled)
+        XCTAssertEqual(original.current?.gripPosition, finger)
+        XCTAssertEqual(softened.current?.gripPosition, finger)
     }
 }
 #endif

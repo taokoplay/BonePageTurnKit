@@ -228,6 +228,7 @@ final class CoreTests: XCTestCase {
             .paged(effect: .inkwash, axis: .horizontal), .paged(effect: .inkwash, axis: .vertical),
             .paged(effect: .icecrack, axis: .horizontal), .paged(effect: .icecrack, axis: .vertical),
             .paged(effect: .wave, axis: .horizontal), .paged(effect: .wave, axis: .vertical),
+            .paged(effect: .bookTurn, axis: .horizontal),
             .paged(effect: .cover, axis: .horizontal), .continuous(axis: .vertical)
         ]
         XCTAssertEqual(PageTurnConfiguration.supportedPresentations.count, expected.count)
@@ -236,7 +237,7 @@ final class CoreTests: XCTestCase {
         }
         for axis in [PageTurnAxis.horizontal, .vertical] {
             for effect in [PageTurnEffect.none, .slide, .cover, .curl, .arch, .burn,
-                           .glitch, .fold, .shatter, .inkwash, .icecrack, .wave] {
+                           .glitch, .fold, .shatter, .inkwash, .icecrack, .wave, .bookTurn] {
                 let presentation = PageTurnPresentation.paged(effect: effect, axis: axis)
                 let configuration = PageTurnConfiguration(presentation: presentation)
                 if expected.contains(presentation) {

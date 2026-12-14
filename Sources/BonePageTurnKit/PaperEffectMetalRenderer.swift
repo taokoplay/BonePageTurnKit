@@ -6,10 +6,10 @@ import MetalKit
 
 extension PageTurnEffect {
     /// 依赖整页两张快照纹理与片段着色器的效果；拖动按位移驱动，没有角点姿态，
-    /// 与参考实现（page-turn-lab）的视频转场一一对应。
+    /// 共用两页快照纹理和整页 GPU 提交路径。
     var isWholePageMetalEffect: Bool {
         switch self {
-        case .burn, .glitch, .fold, .shatter, .inkwash, .icecrack, .wave: return true
+        case .burn, .glitch, .fold, .shatter, .inkwash, .icecrack, .wave, .bookTurn: return true
         default: return false
         }
     }
@@ -40,7 +40,7 @@ extension PageTurnEffect {
     /// 触点作为效果原点：起火点、落墨点、裂源、浪源、碎裂波；上一页点击仍取运动侧页缘中点。
     var usesTouchOrigin: Bool {
         switch self {
-        case .burn, .inkwash, .icecrack, .wave, .shatter: return true
+        case .burn, .inkwash, .icecrack, .wave, .shatter, .bookTurn: return true
         default: return false
         }
     }
@@ -71,8 +71,7 @@ extension PageTurnEffect {
 // MARK: - 共享 GPU 上下文
 
 /// 整页 GPU 翻页效果的共享上下文：设备、命令队列与一次编译的通用着色库。
-/// 火焰烧穿、电视故障、折纸翻页、碎片飞散、水墨晕染、破冰融霜、浪潮共用同一
-/// 顶点函数、同一噪声函数与同一张全屏两三角形管线，仅片段函数不同。
+/// 各整页效果共用顶点函数和全屏两三角形管线。
 @MainActor
 final class PaperEffectMetalContext {
     enum Failure: Error { case unavailable, shader, pipeline }
@@ -709,8 +708,6 @@ final class PaperEffectMetalContext {
 // MARK: - 通用 GPU 绘制器
 
 /// 整页 GPU 翻页效果的通用绘制器：两张整页快照纹理 + 全屏两三角形，
-/// 每帧只更新 uniform。火焰烧穿、电视故障、折纸翻页、碎片飞散、水墨晕染、
-/// 破冰融霜与浪潮共用同一条提交路径，距离场、噪声与配色逐条对齐 page-turn-lab。
 @MainActor
 final class PaperEffectMetalRenderer {
     enum Failure: Error { case context, texture, buffer, pipeline }
@@ -734,14 +731,27 @@ final class PaperEffectMetalRenderer {
     }
 
     private let context: PaperEffectMetalContext
-    private let pipeline: MTLRenderPipelineState
-    private let currentTexture: MTLTexture
-    private let targetTexture: MTLTexture
+    private let pipeline: MTLRenderPipelineState?
+    private let bookRenderer: PaperBookTurnMetal?
+    var followsBookTurnMotion: Bool { bookRenderer != nil }
+    var bookEdgeLimit: PaperBookTurnGeometry.EdgeLimit? {
+        bookEdgeLimit(at: origin)
+    }
+    fileprivate func bookEdgeLimit(at point: SIMD2<Float>) -> PaperBookTurnGeometry.EdgeLimit? {
+        bookRenderer?.edgeLimit(origin: point, reversed: unfoldsTargetPage)
+    }
+    fileprivate func bookOrigin(grip: Float) -> SIMD2<Float> {
+        SIMD2(origin.x, grip * viewport.y)
+    }
+    let rendersBookSheetOnly: Bool
+    private let primaryTexture: MTLTexture
+    private let secondaryTexture: MTLTexture
     private let uniforms: MTLBuffer
     let device: MTLDevice
     private let viewport: SIMD2<Float>
     private let effect: PageTurnEffect
-    private let direction: PageTurnDirection
+    private let unfoldsTargetPage: Bool
+    private let shaderDirection: Float
     private let axis: PageTurnAxis
     private let staticUniformTail: [Float]
     private let ignition3: SIMD2<Float>
@@ -753,25 +763,37 @@ final class PaperEffectMetalRenderer {
     private let shardSeeds: [ShardSeed]
     private let shardVertexBuffer: MTLBuffer
     private let shardPipelines: (background: MTLRenderPipelineState, shards: MTLRenderPipelineState)?
-    private(set) var progress: Float = 0
+    private var shaderProgress: Float
 
     /// - Parameters:
     ///   - current/target: 两页原始快照。
     ///   - size: 页面 pt 尺寸。
     ///   - effect: 整页 GPU 效果。
-    ///   - direction: 逻辑翻页方向；镜像类效果按它决定动画镜像。
+    ///   - direction: 逻辑翻页方向。
     ///   - axis: 翻页轴。
     ///   - origin: 触点原点（顶部原点 pt）；起火点、落墨点或裂源。
     /// - Throws: 设备不可用、管线编译或纹理／缓冲创建失败。
     init(current: CGImage, target: CGImage, size: CGSize, effect: PageTurnEffect,
-         direction: PageTurnDirection, axis: PageTurnAxis, origin: CGPoint) throws {
+         direction: PageTurnDirection, axis: PageTurnAxis, origin: CGPoint,
+         readingOrder: ReaderReadingOrder = .leftToRight, spread: Bool = false,
+         rendersBookSheetOnly: Bool = false) throws {
         guard effect.isWholePageMetalEffect else { throw Failure.context }
         guard let shared = try? PaperEffectMetalContext.shared.get() else { throw Failure.context }
         context = shared
-        pipeline = try shared.pipeline(fragment: effect.metalFragmentName)
+        self.rendersBookSheetOnly = rendersBookSheetOnly && effect == .bookTurn
+        if effect == .bookTurn {
+            bookRenderer = try PaperBookTurnMetal(device: shared.device, size: size, spread: spread, readingOrder: readingOrder)
+            pipeline = nil
+        } else {
+            bookRenderer = nil
+            pipeline = try shared.pipeline(fragment: effect.metalFragmentName)
+        }
         viewport = SIMD2(Float(max(1, size.width)), Float(max(1, size.height)))
         self.effect = effect
-        self.direction = direction
+        let unfoldsTargetPage = effect == .bookTurn && direction == .previous
+        self.unfoldsTargetPage = unfoldsTargetPage
+        shaderProgress = unfoldsTargetPage ? 1 : 0
+        shaderDirection = direction == .next ? 1 : -1
         self.axis = axis
         self.origin = SIMD2(Float(origin.x), Float(origin.y))
         initialOrigin = self.origin
@@ -786,10 +808,12 @@ final class PaperEffectMetalRenderer {
         shardPipelines = effect == .shatter ? try shared.shardPipelines() : nil
         guard let shardVertexBuffer = shared.device.makeBuffer(length: 80 * 3 * 6 * 4, options: .storageModeShared) else { throw Failure.buffer }
         self.shardVertexBuffer = shardVertexBuffer
-        guard let currentTexture = try? shared.loader.newTexture(cgImage: current),
-              let targetTexture = try? shared.loader.newTexture(cgImage: target) else { throw Failure.texture }
-        self.currentTexture = currentTexture
-        self.targetTexture = targetTexture
+        let primaryImage = unfoldsTargetPage ? target : current
+        let secondaryImage = unfoldsTargetPage ? current : target
+        guard let primaryTexture = try? shared.loader.newTexture(cgImage: primaryImage),
+              let secondaryTexture = try? shared.loader.newTexture(cgImage: secondaryImage) else { throw Failure.texture }
+        self.primaryTexture = primaryTexture
+        self.secondaryTexture = secondaryTexture
         let byteCount = Self.uniformFloatCount(of: effect) * 4
         guard let uniforms = shared.device.makeBuffer(length: byteCount, options: .storageModeShared) else { throw Failure.buffer }
         self.uniforms = uniforms
@@ -800,7 +824,8 @@ final class PaperEffectMetalRenderer {
     /// - Parameters: progress: 逻辑进度；origin: 可选的新触点原点（顶部原点 pt）。
     /// - Returns: 无返回值；只更新状态，下一帧绘制时生效。
     func update(progress: CGFloat, origin: CGPoint? = nil) {
-        self.progress = Float(min(1, max(0, progress)))
+        let fraction = min(1, max(0, progress))
+        shaderProgress = Float(unfoldsTargetPage ? 1 - fraction : fraction)
         if let origin { self.origin = SIMD2(Float(origin.x), Float(origin.y)) }
     }
 
@@ -811,50 +836,67 @@ final class PaperEffectMetalRenderer {
         metal.pixelFormat = .bgra8Unorm
     }
 
-    /// - Parameter drawable: 已取到的可绘制帧。无返回值；写入 uniform 并提交一帧。
-    func render(into drawable: CAMetalDrawable) {
-        writeUniforms()
-        guard let command = context.queue.makeCommandBuffer() else { return }
+    /// - Parameters: drawable: 整幅或左栏；rightDrawable: 独立叠放的右栏；onScheduled: 同步首帧与底页；onCompleted: 模拟器终帧回执。
+    /// - Returns: 命令是否已提交。
+    @discardableResult
+    func render(into drawable: CAMetalDrawable, rightDrawable: CAMetalDrawable? = nil,
+                onScheduled: (@Sendable () -> Void)? = nil,
+                onCompleted: (@Sendable () -> Void)? = nil) -> Bool {
+        if bookRenderer == nil { writeUniforms() }
+        guard let command = context.queue.makeCommandBuffer() else { return false }
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = drawable.texture
         pass.colorAttachments[0].loadAction = .dontCare
         pass.colorAttachments[0].storeAction = .store
-        encodeFrame(into: command, pass: pass)
-        command.present(drawable)
+        encodeFrame(into: command, pass: pass, rightTexture: rightDrawable?.texture)
+        if let onScheduled { command.addScheduledHandler { _ in onScheduled() } }
+        else {
+            command.present(drawable)
+            if let rightDrawable { command.present(rightDrawable) }
+        }
+        if let onCompleted { command.addCompletedHandler { if $0.status == .completed { onCompleted() } } }
         command.commit()
+        return true
     }
 
-    /// - Parameter texture: 离屏纹理；供着色器级验收测试同步读取像素，不触碰屏幕。
-    func render(into texture: MTLTexture) {
-        writeUniforms()
+    /// 离屏验收沿用显示端的整幅或双栏编码路径。
+    func render(into texture: MTLTexture, rightTexture: MTLTexture? = nil) {
+        if bookRenderer == nil { writeUniforms() }
         guard let command = context.queue.makeCommandBuffer() else { return }
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = texture
         pass.colorAttachments[0].loadAction = .dontCare
         pass.colorAttachments[0].storeAction = .store
-        encodeFrame(into: command, pass: pass)
+        encodeFrame(into: command, pass: pass, rightTexture: rightTexture)
         command.commit()
         command.waitUntilCompleted()
     }
 
-    /// - Parameters: command: 已就绪的命令缓冲；pass: 指向目标的渲染通道。无返回值。
-    private func encodeFrame(into command: MTLCommandBuffer, pass: MTLRenderPassDescriptor) {
+    private func encodeFrame(into command: MTLCommandBuffer, pass: MTLRenderPassDescriptor,
+                             rightTexture: MTLTexture?) {
+        if let bookRenderer {
+            bookRenderer.encode(into: command, pass: pass, from: primaryTexture, to: secondaryTexture,
+                                progress: shaderProgress, origin: origin, sheetOnly: rendersBookSheetOnly,
+                                rightTexture: rightTexture)
+            return
+        }
+        guard let pipeline else { return }
         guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return }
         if effect == .shatter, let pipelines = shardPipelines {
             // 背景：完整的相邻页（参考实现的 paper(target)）。
             encoder.setRenderPipelineState(pipelines.background)
-            encoder.setFragmentTexture(targetTexture, index: 1)
+            encoder.setFragmentTexture(secondaryTexture, index: 1)
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             // 碎片：CPU 展开的三角形，延迟升序绘制（后离场盖在上层），alpha 混合。
             encoder.setRenderPipelineState(pipelines.shards)
             encoder.setVertexBuffer(shardVertexBuffer, offset: 0, index: 0)
             encoder.setVertexBuffer(uniforms, offset: 0, index: 1)    // float2 viewport
-            encoder.setFragmentTexture(currentTexture, index: 0)
+            encoder.setFragmentTexture(primaryTexture, index: 0)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: shardSeeds.count * 3)
         } else {
             encoder.setRenderPipelineState(pipeline)
-            encoder.setFragmentTexture(currentTexture, index: 0)
-            encoder.setFragmentTexture(targetTexture, index: 1)
+            encoder.setFragmentTexture(primaryTexture, index: 0)
+            encoder.setFragmentTexture(secondaryTexture, index: 1)
             encoder.setFragmentBuffer(uniforms, offset: 0, index: 0)
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         }
@@ -1042,7 +1084,7 @@ final class PaperEffectMetalRenderer {
     /// 无参数；按当前状态重写 uniform 缓冲。无返回值。
     private func writeUniforms() {
         var floats: [Float] = [
-            viewport.x, viewport.y, progress, direction == .next ? 1 : -1,
+            viewport.x, viewport.y, shaderProgress, shaderDirection,
             origin.x, origin.y, axis == .vertical ? 1 : 0, Float(CACurrentMediaTime()),
         ]
         if effect == .burn {
@@ -1061,7 +1103,7 @@ final class PaperEffectMetalRenderer {
         }
         if effect == .shatter {
             Self.fillShardVertices(into: shardVertexBuffer, seeds: shardSeeds,
-                                   viewport: viewport, progress: progress, origin: origin)
+                                   viewport: viewport, progress: shaderProgress, origin: origin)
         }
     }
 
@@ -1069,7 +1111,7 @@ final class PaperEffectMetalRenderer {
     /// 指数 1.4 让前段扩散快、末段沿屏幕边缘扫尾，收尾与落定自然衔接、无静止段。
     /// - Returns: 当前半径（pt）。
     private func pageRadius() -> Float {
-        let phase = min(1, max(0, (progress - 0.02) / 0.95))
+        let phase = min(1, max(0, (shaderProgress - 0.02) / 0.95))
         let eased = pow(phase, 1.4)
         return radiusBase * (0.06 + 1.79 * eased)
     }
@@ -1106,6 +1148,30 @@ final class PaperEffectMetalView: UIView {
         }
     }
     private(set) var presentedTimes: [TimeInterval] = []
+    private var bookDragTarget: (progress: CGFloat, grip: Float)?
+    private var bookProgress: CGFloat = 0
+    private(set) var lastBookSubmission: CGFloat?
+    private(set) var lastBookOrigin: SIMD2<Float>?
+    private var bookInitialFramePending = false
+    var onFirstBookFrame: (() -> Void)?
+    private var onBookDragReachedTarget: (() -> Void)?
+    private static let bookDragArrivalTolerance: CGFloat = 0.006
+    private var bookEndpointSequence = 0
+    private var pendingBookEndpoint: (sequence: Int, remaining: Int)?
+    var hasPresentedBookEndpoint: Bool { pendingBookEndpoint == nil }
+
+    /// 落页侧只是同一帧的第二个输出，没有自己的手势或时钟。
+    final class LandingView: UIView {
+        override class var layerClass: AnyClass { CAMetalLayer.self }
+    }
+    private var bookLanding: LandingView?
+    private var bookPickupOnRight = false
+
+    // GPU 调度回执只将已编码的 drawable 交回主线程呈现。
+    private struct FrameDrawables: @unchecked Sendable {
+        let primary: CAMetalDrawable // 整幅或左栏
+        let right: CAMetalDrawable?
+    }
     private var active = true
     /// 原生收尾与绘制共用此时钟；设置后由视图时钟推进收尾进度。
     var beforeRender: ((TimeInterval) -> Void)? {
@@ -1118,16 +1184,48 @@ final class PaperEffectMetalView: UIView {
         self.renderer = renderer
         super.init(frame: frame)
         isUserInteractionEnabled = false
-        isOpaque = true
-        if let metal = layer as? CAMetalLayer { renderer.configure(metal) }
+        isOpaque = !renderer.rendersBookSheetOnly
+        isHidden = renderer.rendersBookSheetOnly
+        if let metal = layer as? CAMetalLayer {
+            renderer.configure(metal)
+            metal.presentsWithTransaction = renderer.rendersBookSheetOnly
+        }
         clock.onTick = { [weak self] elapsed in self?.renderLatest(elapsed: elapsed) }
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { nil }
 
+    func installBookLanding(in container: UIView, pickupOnRight: Bool) {
+        guard renderer.rendersBookSheetOnly, bookLanding == nil, let paper = superview else { return }
+        let scale = max(1, window?.screen.scale ?? traitCollection.displayScale)
+        let split = floor(paper.bounds.width * scale / 2) / scale
+        guard split > 0 else { return }
+        let halves = paper.bounds.divided(atDistance: split, from: .minXEdge)
+        let landing = LandingView(frame: paper.convert(pickupOnRight ? halves.slice : halves.remainder, to: container))
+        guard let metal = landing.layer as? CAMetalLayer else { return }
+        landing.isUserInteractionEnabled = false
+        landing.isOpaque = false
+        landing.isHidden = true
+        renderer.configure(metal)
+        metal.presentsWithTransaction = true
+        bookLanding = landing
+        bookPickupOnRight = pickupOnRight
+        frame = pickupOnRight ? halves.remainder : halves.slice
+        container.addSubview(landing)
+        setNeedsLayout()
+    }
+
     /// - Parameters: progress: 逻辑进度；origin: 可选的新触点原点。无返回值；下一帧绘制生效。
-    func setProgress(_ progress: CGFloat, origin: CGPoint? = nil) {
-        renderer.update(progress: progress, origin: origin)
+    func setProgress(_ progress: CGFloat, origin: CGPoint? = nil, followsTouch: Bool = false) {
+        if renderer.followsBookTurnMotion, followsTouch, window != nil {
+            renderer.update(progress: bookProgress, origin: origin)
+            bookDragTarget = (progress, renderer.bookEdgeLimit?.grip ?? 0.5)
+        } else {
+            bookDragTarget = nil
+            bookProgress = progress
+            onBookDragReachedTarget = nil
+            renderer.update(progress: progress, origin: origin)
+        }
         clock.start(maximumFramesPerSecond: window?.screen.maximumFramesPerSecond)
     }
 
@@ -1139,11 +1237,23 @@ final class PaperEffectMetalView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        if let metal = layer as? CAMetalLayer {
-            let scale = window?.screen.scale ?? traitCollection.displayScale
-            let size = CGSize(width: max(1, bounds.width * scale), height: max(1, bounds.height * scale))
+        let scale = max(1, window?.screen.scale ?? traitCollection.displayScale)
+        func sizeDrawable(_ panel: UIView) {
+            guard let metal = panel.layer as? CAMetalLayer else { return }
+            let size = CGSize(width: max(1, (panel.bounds.width * scale).rounded()),
+                              height: max(1, (panel.bounds.height * scale).rounded()))
             if metal.drawableSize != size { metal.drawableSize = size }
         }
+        sizeDrawable(self)
+        if let bookLanding { sizeDrawable(bookLanding) }
+    }
+
+    private func acquireFrame(from metal: CAMetalLayer) -> FrameDrawables? {
+        guard let pickup = metal.nextDrawable() else { return nil }
+        guard let bookLanding else { return FrameDrawables(primary: pickup, right: nil) }
+        guard let landing = (bookLanding.layer as? CAMetalLayer)?.nextDrawable() else { return nil }
+        return bookPickupOnRight ? FrameDrawables(primary: landing, right: pickup)
+                                 : FrameDrawables(primary: pickup, right: landing)
     }
 
     /// 首末提交帧的时间跨度（秒）；呈现时间戳不可靠时用它换算 GPU 帧率。
@@ -1151,18 +1261,39 @@ final class PaperEffectMetalView: UIView {
     private(set) var submissionSpan: TimeInterval = 0
 
     /// 清理时钟与状态；无参数及返回值。
-    func invalidate() { active = false; beforeRender = nil; clock.stop() }
+    func invalidate() {
+        active = false
+        beforeRender = nil
+        onFirstBookFrame = nil
+        onBookDragReachedTarget = nil
+        bookLanding?.removeFromSuperview()
+        bookLanding = nil
+        clock.stop()
+    }
 
     /// - Parameter elapsed: 可见帧推进秒数。无返回值；先推进收尾，再提交当前帧。
     private func renderLatest(elapsed: TimeInterval) {
         guard active, let metal = layer as? CAMetalLayer, window != nil else { clock.stop(); return }
-        beforeRender?(elapsed)
+        guard !bookInitialFramePending else { return }
+        let isFirstBookFrame = renderer.rendersBookSheetOnly && lastBookSubmission == nil
+        if !isFirstBookFrame { beforeRender?(elapsed) }
         guard active, window != nil, bounds.width > 0, bounds.height > 0 else { return }
+        let nextBookProgress: CGFloat
+        var nextOrigin = renderer.origin
+        if let target = bookDragTarget, let limit = renderer.bookEdgeLimit(at: lastBookOrigin ?? renderer.origin) {
+            let next = limit.follow(from: bookProgress, to: target.progress, targetGrip: target.grip, elapsed: elapsed)
+            nextBookProgress = next.progress
+            nextOrigin = renderer.bookOrigin(grip: next.grip)
+        } else { nextBookProgress = bookProgress }
+        if renderer.rendersBookSheetOnly, nextBookProgress == lastBookSubmission, nextOrigin == lastBookOrigin {
+            if beforeRender == nil { clock.stop() }
+            return
+        }
         layoutIfNeeded()
-        guard let drawable = metal.nextDrawable() else { return }
+        guard let frame = acquireFrame(from: metal) else { return }
         if collectsPresentationMetrics {
             #if !targetEnvironment(simulator)
-            drawable.addPresentedHandler { [weak self] presented in
+            frame.primary.addPresentedHandler { [weak self] presented in
                 let timestamp = presented.presentedTime
                 DispatchQueue.main.async { [weak self] in
                     self?.recordPresentedTime(timestamp)
@@ -1170,7 +1301,100 @@ final class PaperEffectMetalView: UIView {
             }
             #endif
         }
-        renderer.render(into: drawable)
+        if isFirstBookFrame {
+            submitFirstBookFrame(frame, progress: bookDragTarget == nil ? 0 : nextBookProgress)
+            return
+        }
+        if renderer.followsBookTurnMotion {
+            renderer.update(progress: nextBookProgress, origin: CGPoint(x: CGFloat(nextOrigin.x), y: CGFloat(nextOrigin.y)))
+        }
+        let endpointCompleted = trackBookEndpoint(nextBookProgress, in: frame)
+        guard renderer.render(into: frame.primary, rightDrawable: frame.right, onCompleted: endpointCompleted) else { return }
+        bookProgress = nextBookProgress
+        noteSubmission(progress: nextBookProgress)
+        completeBookDragIfReady()
+    }
+
+    private func submitFirstBookFrame(_ frame: FrameDrawables, progress: CGFloat) {
+        let origin = renderer.origin
+        renderer.update(progress: progress)
+        let endpointCompleted = trackBookEndpoint(progress, in: frame)
+        bookInitialFramePending = renderer.render(into: frame.primary, rightDrawable: frame.right, onScheduled: { [weak self] in
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.bookInitialFramePending = false
+                guard self.active, self.window != nil, let layer = self.layer as? CAMetalLayer else { return }
+                // 松手前未显示的拖动帧不能插入收尾。下一帧从静态起点提交。
+                guard progress == 0 || self.bookDragTarget != nil else { return }
+                if self.bookDragTarget != nil { self.bookProgress = progress }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                frame.primary.present()
+                frame.right?.present()
+                self.bookLanding?.isHidden = false
+                self.isHidden = false
+                self.noteSubmission(progress: progress)
+                self.lastBookOrigin = origin
+                let onFirstBookFrame = self.onFirstBookFrame
+                self.onFirstBookFrame = nil
+                onFirstBookFrame?()
+                CATransaction.commit()
+                layer.presentsWithTransaction = false
+                (self.bookLanding?.layer as? CAMetalLayer)?.presentsWithTransaction = false
+                self.completeBookDragIfReady()
+            }
+        }, onCompleted: endpointCompleted)
+        renderer.update(progress: bookProgress)
+    }
+
+    private var bookDragReachedTarget: Bool {
+        guard let target = bookDragTarget, let shown = lastBookOrigin,
+              let limit = renderer.bookEdgeLimit(at: shown), let progress = lastBookSubmission else { return false }
+        return abs(target.progress - progress) <= Self.bookDragArrivalTolerance
+            && abs(target.grip - limit.grip) <= Float(Self.bookDragArrivalTolerance)
+    }
+
+    func waitForBookDragTarget(_ release: @escaping () -> Void) -> Bool {
+        guard bookDragTarget != nil, !bookDragReachedTarget else { return false }
+        onBookDragReachedTarget = release
+        return true
+    }
+
+    private func completeBookDragIfReady() {
+        guard let release = onBookDragReachedTarget, bookDragReachedTarget else { return }
+        onBookDragReachedTarget = nil
+        release()
+    }
+
+    /// 动画按提交帧推进。终帧另等呈现回执，模拟器使用 GPU 完成回执。
+    private func trackBookEndpoint(_ progress: CGFloat, in frame: FrameDrawables) -> (@Sendable () -> Void)? {
+        guard renderer.rendersBookSheetOnly, progress == 0 || progress == 1 else { return nil }
+        bookEndpointSequence &+= 1
+        let endpoint = bookEndpointSequence
+        let acknowledge: @Sendable () -> Void = { [weak self] in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.active, var pending = self.pendingBookEndpoint,
+                      pending.sequence == endpoint else { return }
+                pending.remaining -= 1
+                self.pendingBookEndpoint = pending.remaining > 0 ? pending : nil
+            }
+        }
+        #if targetEnvironment(simulator)
+        pendingBookEndpoint = (endpoint, 1) // 两栏共用一次命令完成回执。
+        return acknowledge
+        #else
+        pendingBookEndpoint = (endpoint, frame.right == nil ? 1 : 2)
+        frame.primary.addPresentedHandler { if $0.presentedTime > 0 { acknowledge() } }
+        frame.right?.addPresentedHandler { if $0.presentedTime > 0 { acknowledge() } }
+        return nil
+        #endif
+    }
+
+    private func noteSubmission(progress: CGFloat) {
+        if renderer.followsBookTurnMotion {
+            lastBookSubmission = progress
+            lastBookOrigin = renderer.origin
+        }
         submittedFrameCount += 1
         let now = CACurrentMediaTime()
         if let first = firstSubmissionTime { submissionSpan = now - first }

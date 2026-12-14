@@ -121,6 +121,20 @@ final class FullScreenReaderDemoViewController: UIViewController, UIGestureRecog
            restored.validationMessage() == nil { settings = restored }
         if ProcessInfo.processInfo.arguments.contains("--reset-demo-settings") { savedIndex = 0 }
         else { savedIndex = max(0, UserDefaults.standard.integer(forKey: sourceKey)) }
+        previewsBookTurn = ProcessInfo.processInfo.arguments.contains("--paper-book-turn")
+        if previewsBookTurn {
+            settings.effect = "bookTurn"
+            settings.content = "text"
+            settings.axis = "horizontal"
+            settings.pageLayout = ProcessInfo.processInfo.arguments.contains("--single") ? "single" : "spread"
+            settings.spine = "automatic"
+            settings.motion = "wholePage"
+            settings.zoomEnabled = false
+            settings.animated = true
+            settings.panEnabled = true
+            settings.tapTurns = true
+            settings.automaticMode = "manual"
+        }
         view.backgroundColor = FullScreenDemoContentFactory.paperColor
         view.accessibilityIdentifier = "fullscreen-demo"
         readerMount.frame = view.bounds; readerMount.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -415,12 +429,15 @@ final class FullScreenReaderDemoViewController: UIViewController, UIGestureRecog
         view.window?.overrideUserInterfaceStyle = style
         view.tintColor = .systemTeal
     }
+    private var previewsBookTurn = false
+
     func persistSettings() {
+        previewsBookTurn = false
         if let data = try? JSONEncoder().encode(settings) { UserDefaults.standard.set(data, forKey: settingsKey) }
         savePosition()
     }
     @objc func savePosition() {
-        guard let scene, scene.factory.units.indices.contains(scene.focusedUnit) else { return }
+        guard !previewsBookTurn, let scene, scene.factory.units.indices.contains(scene.focusedUnit) else { return }
         UserDefaults.standard.set(scene.factory.units[scene.focusedUnit].sourceIndex, forKey: sourceKey)
     }
     @objc private func previewPosition() { pageLabel.text = "第 \(Int(positionSlider.value.rounded()) + 1) 个展示单元" }

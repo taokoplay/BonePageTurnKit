@@ -510,6 +510,69 @@ final class FullScreenDemoUITests: XCTestCase {
         capture(app, "全屏连续滚屏")
     }
 
+    func testSingleBookTurnCommitsDiagonalPullAfterHoldingStill() {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments = ["--fullscreen-reader", "--paper-book-turn", "--single", "--reset-demo-settings"]
+        app.launch()
+        defer { app.terminate() }
+        XCTAssertTrue(app.textViews["fullscreen-demo-body"].firstMatch.waitForExistence(timeout: 15))
+        let canvas = app.otherElements["fullscreen-reader-canvas"]
+        // 水平只走 47% 屏宽，合计约 56% 屏宽。停住再松手，排除快甩判定。
+        let dy = 0.30 * canvas.frame.width / canvas.frame.height
+        let start = CGVector(dx: 0.80, dy: 0.55)
+        let end = CGVector(dx: 0.33, dy: 0.55 - dy)
+        curlTextDrag(app, from: start, to: end, speed: .slow, hold: 0.3)
+        verifyCurlTextLanding(1, sample: "立体纸页-斜拖停住后前翻", app: app)
+        curlTextDrag(app, from: end, to: start, speed: .slow, hold: 0.3)
+        verifyCurlTextLanding(0, sample: "立体纸页-斜拖停住后回翻", app: app)
+    }
+
+    func testSingleBookTurnShortDragUsesPageMidpoint() {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments = ["--fullscreen-reader", "--paper-book-turn", "--single", "--reset-demo-settings"]
+        app.launch()
+        defer { app.terminate() }
+        XCTAssertTrue(app.textViews["fullscreen-demo-body"].firstMatch.waitForExistence(timeout: 15))
+        func drag(_ from: CGFloat, _ to: CGFloat, landing: Int, sample: String) {
+            curlTextDrag(app, from: CGVector(dx: from, dy: 0.5), to: CGVector(dx: to, dy: 0.5),
+                         speed: .slow, hold: 0.4)
+            verifyCurlTextLanding(landing, sample: sample, app: app)
+        }
+        drag(0.62, 0.54, landing: 0, sample: "立体纸页-短拖未到中线回弹")
+        drag(0.54, 0.46, landing: 1, sample: "立体纸页-等距短拖过中线前翻")
+        drag(0.86, 0.94, landing: 0, sample: "立体纸页-右缘短拖直接放手回翻")
+    }
+
+    func testBookTurnSpreadTapsSwipesAndShowsMidTurn() {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments = ["--fullscreen-reader", "--paper-book-turn", "--reset-demo-settings"]
+        app.launch()
+        defer { app.terminate() }
+        let canvas = app.otherElements["fullscreen-reader-canvas"]
+        XCTAssertTrue(app.textViews["fullscreen-demo-body"].firstMatch.waitForExistence(timeout: 15))
+        showMenu(app)
+        XCTAssertEqual(app.staticTexts["reader-state"].label, "横向立体纸页")
+        let position = app.staticTexts["reader-position"]
+        let start = position.label
+        app.buttons["reader-next"].tap()
+        wait { position.label != start }
+        let second = position.label
+        canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.84, dy: 0.42))
+            .press(forDuration: 0.05, thenDragTo: canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.48)))
+        wait { position.label != second }
+        canvas.swipeRight()
+        wait { position.label == second }
+        action("半翻预览 50%", button: "reader-debug", app: app)
+        wait { app.staticTexts["reader-notice"].label.contains("已停在半翻状态") }
+        capture(app, "立体纸页双页半翻")
+    }
+
     func testModePickerGridRestrictionsCancelAndThemes() {
         let app = launch(); defer { app.terminate() }
         modePicker(app)

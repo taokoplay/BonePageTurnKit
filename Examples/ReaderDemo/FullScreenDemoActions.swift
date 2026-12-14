@@ -6,7 +6,7 @@ import os
 extension FullScreenReaderDemoViewController {
     /// - Parameters: effect: 效果；axis: 轴向。返回简短中文名称。
     func modeTitle(_ effect: String, axis: String) -> String {
-        let labels = ["none": "无动画", "slide": "平移", "cover": "覆盖", "curl": "仿真", "arch": "拱页", "burn": "火焰", "glitch": "故障", "fold": "折纸", "shatter": "碎片", "inkwash": "水墨", "icecrack": "破冰", "wave": "浪潮", "continuous": "连续滚屏"]
+        let labels = ["none": "无动画", "slide": "平移", "cover": "覆盖", "curl": "仿真", "arch": "拱页", "burn": "火焰", "glitch": "故障", "fold": "折纸", "shatter": "碎片", "inkwash": "水墨", "icecrack": "破冰", "wave": "浪潮", "bookTurn": "立体纸页", "continuous": "连续滚屏"]
         return effect == "continuous" ? "连续滚屏" : "\(axis == "horizontal" ? "横向" : "纵向")\(labels[effect] ?? effect)"
     }
 
@@ -307,7 +307,7 @@ private final class FullScreenDemoDiagnosticsController: UIViewController {
 @MainActor
 private final class FullScreenDemoModePickerController: UIViewController {
     private enum PageType: String, CaseIterable {
-        case none, slide, cover, curl, arch, burn, glitch, fold, shatter, inkwash, icecrack, wave, continuous
+        case none, slide, cover, curl, arch, bookTurn, burn, glitch, fold, shatter, inkwash, icecrack, wave, continuous
 
         var title: String {
             switch self {
@@ -323,6 +323,7 @@ private final class FullScreenDemoModePickerController: UIViewController {
             case .inkwash: return "水墨晕染"
             case .icecrack: return "破冰融霜"
             case .wave: return "浪潮"
+            case .bookTurn: return "立体纸页"
             case .continuous: return "连续滚动"
             }
         }
@@ -340,12 +341,13 @@ private final class FullScreenDemoModePickerController: UIViewController {
             case .inkwash: return "drop"
             case .icecrack: return "snowflake"
             case .wave: return "water.waves"
+            case .bookTurn: return "book.pages"
             case .continuous: return "scroll"
             }
         }
         var fixedAxis: String? {
             switch self {
-            case .cover: return "horizontal"
+            case .cover, .bookTurn: return "horizontal"
             case .continuous: return "vertical"
             default: return nil
             }
@@ -360,6 +362,7 @@ private final class FullScreenDemoModePickerController: UIViewController {
             case .inkwash: return "水墨晕染：从触点洇开湿墨，中心退墨显露下一页文字。"
             case .icecrack: return "破冰融霜：冰缝从触点放射蔓延，冰块逐块剥落；手指移到哪里融到哪里。"
             case .wave: return "浪潮：浪锋沿翻页方向整幅推进，浪头白沫翻滚，水面下显露下一页。"
+            case .bookTurn: return "横滑平翻，斜滑时纸页随轨迹倾斜，双页显示实际背面。"
             case .curl, .arch: return "支持两个方向，页面整体移动。"
             case .continuous: return "连续滚动仅支持纵向，使用单页正文滚动并关闭图片缩放。"
             case .none, .slide: return "支持两个方向；“仅正文运动”等选项可在阅读设置中调整。"
@@ -548,6 +551,7 @@ private final class FullScreenDemoModePickerController: UIViewController {
         case .none, .slide: next.spine = "automatic"
         case .cover: next.spine = "automatic"; next.motion = "wholePage"
         case .curl, .arch, .burn, .glitch, .fold, .shatter, .inkwash, .icecrack, .wave: next.motion = "wholePage"
+        case .bookTurn: next.spine = "automatic"; next.motion = "wholePage"
         case .continuous:
             next.pageLayout = "single"; next.spine = "automatic"; next.motion = "contentOnly"; next.zoomEnabled = false
         }

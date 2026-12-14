@@ -56,7 +56,7 @@ let verticalContinuous = PageTurnPresentation.continuous(axis: .vertical)
 
 ## 当前支持组合与实现依据
 
-以下与实际配置校验一致；原 App 模式到新宿主的适配尚未实施。
+支持范围以 [配置校验源码](../Sources/BonePageTurnKit/BonePageTurnKit.swift) 为准。新增效果按 [新翻页方式开发要求与验收手册](PageTurnEffectGuide.md) 同步能力表、Demo 与回归测试；原 App 模式到新宿主的适配尚未实施。
 
 | 展示/效果 | 横向 | 纵向 | 实现边界 |
 | --- | --- | --- | --- |
@@ -65,6 +65,8 @@ let verticalContinuous = PageTurnPresentation.continuous(axis: .vertical)
 | paged + cover | 已实现 | 明确拒绝 | 当前覆盖几何基于 x 轴 |
 | paged + curl | 已实现 | 已实现 | 单页卷曲或中央真实双页；轴向几何与采样成对映射 |
 | paged + arch | 已实现 | 已实现 | 单页／中央双页拱起曲面；保留真实页面及受预算约束的临时快照 |
+| paged + bookTurn | 已实现 | 明确拒绝 | [立体纸页](PaperBookTurn.md)：单页自动书脊，双页自动或中央书脊 |
+| paged + burn、glitch、fold、shatter、inkwash、icecrack、wave | 已实现 | 已实现 | [整页 GPU 效果](PageMetalEffects.md)，使用自动书脊 |
 | continuous | 明确拒绝 | 已实现 | 异高块窗口、任意像素位置、锚点补偿与按可读高度补屏 |
 
 效果与轴向独立不等于所有组合都有效。SDK应提供可查询的支持范围，并在应用配置时统一验证；验证失败保持当前展示与配置，返回明确错误，不静默降级。
@@ -93,7 +95,7 @@ let verticalContinuous = PageTurnPresentation.continuous(axis: .vertical)
 ## 内部实现原则
 
 - 轴向用于选择主轴位移、速度、容器长度、坐标及边缘区域；尽量集中几何转换，减少横纵两份重复状态机。
-- 各效果完成阈值与时长明确记录：覆盖／平移沿用半屏归一化，纸张采用整页 17% 及 500 point/s；不能声称新曲面与旧系统／Metal 后端手感完全相同。
+- 各效果分别记录完成阈值与时长。覆盖／平移使用半屏归一化，仿真／拱页沿用纸张行程门槛，单页仿真另看触点与可见面积。立体纸页使用半屏行程、内置单页抓取点过中线或正向快甩，快速反甩优先取消。详见 [立体纸页](PaperBookTurn.md)。
 - next/previous 由逻辑内容顺序定义；水平 LTR/RTL 显式映射手势与双页侧序，纵向仍为上到下，纸张显式边缘书脊优先决定拖动方向。
 - 效果或轴向切换统一经过生命周期与展示版本切换。宿主先保存语义锚点，必要时重新排版，新renderer确认后再提交配置；不只修改一个枚举字段。
 - 连续模式的位移和稳定锚点不强制改造成逐页成功事件。分页与连续共用基础身份和取消规则，各自保留适用的事件。

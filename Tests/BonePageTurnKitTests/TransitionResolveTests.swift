@@ -3,7 +3,7 @@ import UIKit
 import XCTest
 @testable import BonePageTurnKit
 
-/// `.didResolve` 的三拍语义：去向已定、早于任何动画帧，且不切换当前页与令牌。
+/// 四拍中的 `.didResolve`：去向已定，早于收尾，不切换当前页与令牌。
 @MainActor
 final class TransitionResolveTests: XCTestCase {
     private func page(_ index: Int) throws -> PageContent {
@@ -95,6 +95,25 @@ final class TransitionResolveTests: XCTestCase {
         let committed = try XCTUnwrap(commitSnapshot)
         XCTAssertEqual(committed.0.unitID, "3")
         XCTAssertEqual(committed.1.unitID, "3")
+    }
+
+    func testBookTurnCancellationInResolveKeepsTheOriginalPage() throws {
+        let reader = try reader(effect: .bookTurn)
+        defer { reader.invalidate() }
+        supply(reader)
+        let original = reader.currentPage.identity
+        var events: [PageTransitionEvent] = []
+        reader.onTransition = { [weak reader] event in
+            events.append(event)
+            if case .didResolve = event { reader?.cancelTransition() }
+        }
+        _ = try reader.turn(.next)
+        finish(reader)
+        guard case .willBegin(let turn) = events.first else { return XCTFail("缺少开始事件") }
+        XCTAssertEqual(events, [.willBegin(turn), .didResolve(turn), .didSettle(turn, completed: false)])
+        XCTAssertEqual(reader.currentPage.identity, original)
+        XCTAssertEqual(reader.contentRequestToken.identity, original)
+        XCTAssertFalse(reader.isTransitioning)
     }
 
     /// 无参数；取消的事务不发翻定，只有开始与落定；无动画路径同帧交付翻定与提交。无返回值。

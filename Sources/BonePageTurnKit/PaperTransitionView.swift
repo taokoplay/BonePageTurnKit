@@ -53,6 +53,30 @@ final class PaperTransitionView: UIView {
     var hasLiveNativePagePresentation: Bool { effectMetalView?.window != nil }
     /// 整页 GPU 图层的已提交帧数。
     var pageMetalSubmittedFrameCount: Int { effectMetalView?.submittedFrameCount ?? 0 }
+    var lastBookSubmission: CGFloat? { effectMetalView?.lastBookSubmission }
+    var lastBookOrigin: CGPoint? {
+        effectMetalView?.lastBookOrigin.map { CGPoint(x: CGFloat($0.x), y: CGFloat($0.y)) }
+    }
+    var bookEdgeLimit: PaperBookTurnGeometry.EdgeLimit? { effectMetalRenderer?.bookEdgeLimit }
+    var hasBookSheet: Bool { effect == .bookTurn && usesMetalPageRendering }
+    var bookUnderPage: CGImage? { lastBookSubmission == nil ? currentImage : targetImage }
+
+    /// 一张纸仍然只用一个时钟。只有和前一张重叠的双页需要分开叠放。
+    func installBookLanding(in container: UIView, pickupOnRight: Bool) {
+        guard hasBookSheet, spine == .center else { return }
+        effectMetalView?.installBookLanding(in: container, pickupOnRight: pickupOnRight)
+    }
+
+    /// 首张纸叶呈现时，同事务替换书页的静态底图。
+    func onFirstBookFrame(_ updateBackdrop: @escaping () -> Void) {
+        effectMetalView?.onFirstBookFrame = updateBackdrop
+    }
+
+    /// 回放早已松手的排队手势时，先让纸叶到达保存的触点。
+    func waitForBookDragTarget(_ release: @escaping () -> Void) -> Bool {
+        hasLiveNativePagePresentation && effectMetalView?.waitForBookDragTarget(release) == true
+    }
+    var paperReleaseSubmissionCount: Int { effect == .bookTurn ? pageMetalSubmittedFrameCount : nativeCornerSubmittedFrameCount }
     /// 整页 GPU 图层的逐帧呈现时间（诊断开启时采集）。
     var pagePresentationTimes: [TimeInterval] { effectMetalView?.presentedTimes ?? [] }
     /// 整页 GPU 图层的首末提交帧跨度（秒）；呈现时间戳不可靠时的 GPU 帧率兜底。
@@ -71,7 +95,13 @@ final class PaperTransitionView: UIView {
         return metalView?.releaseStartDrag ?? cornerDrag
     }
     /// 原生纸面是否已经不会再提交新帧。
-    var nativeFramesExhausted: Bool { metalView?.framesExhausted ?? true }
+    var nativeFramesExhausted: Bool {
+        if effect == .bookTurn, hasLiveNativePagePresentation { return lastBookSubmission == progress }
+        return metalView?.framesExhausted ?? true
+    }
+    var nativeFinalFrameReady: Bool {
+        nativeFramesExhausted && (effect != .bookTurn || effectMetalView?.hasPresentedBookEndpoint != false)
+    }
     var hasCornerFrameInFlight: Bool { metalView?.hasFrameInFlight == true }
     private(set) var softwareCornerDrawCount = 0
     /// 本次是否复用了传入的当前页位图（未重新抓取）。
@@ -79,6 +109,7 @@ final class PaperTransitionView: UIView {
     /// 本次是否复用了传入的目标页位图（邻页空闲预取）。
     private(set) var didReuseTargetSnapshot = false
     /// 本次抓取的目标页位图；下一笔翻页可用作当前页缓存。
+    var currentSnapshot: CGImage? { currentImage }
     var targetSnapshot: CGImage? { targetImage }
     var targetTextureSnapshot: PaperCornerMetalRenderer.TextureSnapshot? { metalRenderer?.targetPageSnapshot }
     var textureUploadCount: Int { metalRenderer?.textureUploadCount ?? 0 }
@@ -235,7 +266,12 @@ final class PaperTransitionView: UIView {
             let origin = effectOrigin ?? CGPoint(x: size.width * 0.79, y: size.height * 0.565)
             if PaperEffectMetalRenderer.isSupported,
                let renderer = try? PaperEffectMetalRenderer(current: current, target: target, size: size,
-                   effect: effect, direction: direction, axis: axis, origin: origin) {
+                   effect: effect, direction: direction, axis: axis, origin: origin, readingOrder: readingOrder,
+                   spread: spine == .center, rendersBookSheetOnly: effect == .bookTurn) {
+                if effect == .bookTurn {
+                    isOpaque = false
+                    backgroundColor = nil
+                }
                 effectMetalRenderer = renderer
                 let display = PaperEffectMetalView(renderer: renderer, frame: CGRect(origin: .zero, size: size))
                 display.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -276,7 +312,7 @@ final class PaperTransitionView: UIView {
         self.cornerDrag = cornerDrag
         if effect.isWholePageMetalEffect {
             // 水墨／破冰的原点跟随手指；火焰等固定原点效果每次收到同一原点。
-            effectMetalView?.setProgress(self.progress, origin: pageOrigin)
+            effectMetalView?.setProgress(self.progress, origin: pageOrigin, followsTouch: followsTouch)
             return
         }
         if let renderer = metalRenderer, let cornerDrag {
@@ -352,7 +388,10 @@ final class PaperTransitionView: UIView {
         sheetBackdrop = backdrop
     }
 
-    func stopNativeRelease() { metalView?.beforeRender = nil }
+    func stopNativeRelease() {
+        metalView?.beforeRender = nil
+        effectMetalView?.beforeRender = nil
+    }
 
     /// - Parameter rect: UIKit 请求刷新的区域；始终按完整 bounds 投影，避免局部刷新改变几何。
     /// - Returns: 无返回值。
@@ -375,6 +414,7 @@ final class PaperTransitionView: UIView {
             Self.drawImage(current, in: page, context: context); return
         }
         if effect.isWholePageMetalEffect {
+            if hasBookSheet { return } // 底页与所有翻动纸叶共用同一个静态底层。
             // GPU 图层负责动态纸面；父层只保留一次静态底图。
             Self.drawImage(current, in: page, context: context)
             return
