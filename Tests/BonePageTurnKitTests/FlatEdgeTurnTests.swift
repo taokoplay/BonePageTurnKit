@@ -322,7 +322,8 @@ final class FlatEdgeTurnTests: XCTestCase {
                 send(pan, to: reader, state: .changed, translation: translation)
                 let input = try XCTUnwrap(reader.activePaperView?.cornerDrag)
                 XCTAssertFalse(input.prefersFlatTurn)
-                XCTAssertEqual(input.gripOrigin.y, pan.origin.y, accuracy: 1e-6)
+                XCTAssertEqual(input.origin, pan.origin, "转向不能覆盖真实按下点")
+                XCTAssertTrue((0...input.canvasSize.height).contains(input.gripOrigin.y))
                 XCTAssertEqual(input.gripPosition.x, pan.origin.x + translation.x, accuracy: 1e-6)
                 XCTAssertEqual(input.gripPosition.y, pan.origin.y + translation.y, accuracy: 1e-6)
                 let folded = try XCTUnwrap(input.foldingPresentation(direction: direction,
@@ -361,16 +362,21 @@ final class FlatEdgeTurnTests: XCTestCase {
             send(pan, to: reader, state: .changed, translation: CGPoint(x: sign * 110, y: -36))
             let angled = try XCTUnwrap(reader.activePaperView?.cornerDrag)
             XCTAssertFalse(angled.prefersFlatTurn, "横拖后改变角度必须能退出平翻投影")
-            XCTAssertEqual(angled.gripOrigin.y, initial.gripOrigin.y, accuracy: 1e-6,
-                           "转向时抓取高度不能突然跳到纸角")
+            XCTAssertEqual(angled.origin, initial.origin)
+            XCTAssertGreaterThan(angled.gripOrigin.y, 0)
+            XCTAssertLessThan(angled.gripOrigin.y, angled.canvasSize.height)
             XCTAssertEqual(angled.gripPosition.y, pan.origin.y - 36, accuracy: 1e-6)
             let folded = try XCTUnwrap(angled.foldingPresentation(direction: direction,
                 size: angled.canvasSize, spread: false))
-            XCTAssertEqual(folded.gripOrigin.y, initial.gripOrigin.y, accuracy: 1e-6)
+            XCTAssertEqual(folded.gripOrigin.y, angled.gripOrigin.y, accuracy: 1e-6)
             XCTAssertTrue(PaperCornerCurlGeometry.patches(for: folded, stripCount: 64).contains {
                 abs($0.transform.b) > 0.01 || abs($0.transform.c) > 0.01
             })
             send(pan, to: reader, state: .changed, translation: CGPoint(x: sign * 160, y: 0))
+            // 回到起手高度的瞬间仍向下斜滑，继续水平移动后才应回正。
+            let downward = try XCTUnwrap(reader.activePaperView?.cornerDrag)
+            XCTAssertGreaterThan(downward.translation.y, 0)
+            send(pan, to: reader, state: .changed, translation: CGPoint(x: sign * 250, y: 0))
             let straightAgain = try XCTUnwrap(reader.activePaperView?.cornerDrag)
             let flat = try XCTUnwrap(straightAgain.foldingPresentation(direction: direction,
                 size: straightAgain.canvasSize, spread: false))

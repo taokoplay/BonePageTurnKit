@@ -60,6 +60,14 @@ private final class PaperCornerMetalContext {
     """
 }
 
+private extension PaperCornerDrag {
+    /// 按实际材料姿态判定两端，回翻时展开和折完的顺序相反。
+    var isCurlEndpoint: Bool {
+        let cross = axis == .horizontal ? translation.y : translation.x
+        return translation == .zero || (progress == 1 && cross == 0)
+    }
+}
+
 /// 四角卷曲的 GPU 绘制器。正反面和阴影共用一批三角形，一次提交；没有逐块整页重绘。
 final class PaperCornerMetalRenderer {
     private struct Vertex {
@@ -106,10 +114,11 @@ final class PaperCornerMetalRenderer {
     private var current: MTLTexture?
     private var target: MTLTexture?
     private let size: CGSize
-    private let axis: PageTurnAxis
+    fileprivate let axis: PageTurnAxis
     fileprivate let direction: PageTurnDirection
     private let readingOrder: ReaderReadingOrder
     private let spread: Bool
+    fileprivate let spreadCurlAxis: PageTurnAxis?
     private let strips: Int
     private let color: SIMD4<Float>
     private let backsideTextOpacity: Float
@@ -164,6 +173,7 @@ final class PaperCornerMetalRenderer {
          backsideTextOpacity: Float = 0, defersTextureUpload: Bool = false) throws {
         context = try PaperCornerMetalContext.shared.get()
         self.size = size; self.axis = axis; self.direction = direction; self.spread = spread; self.strips = strips
+        spreadCurlAxis = spread && effect == .curl ? axis : nil
         self.readingOrder = readingOrder
         self.backsideTextOpacity = backsideTextOpacity
         maximumVertices = effect == .arch ? 32_768 : 8_192
@@ -247,14 +257,38 @@ final class PaperCornerMetalRenderer {
         folding.interactivePresentation(direction: direction, size: size, spread: spread)
     }
 
-    /// - Parameters: drag: 已求得的材料折面；drawable: 目标图层；ghostUnderPage: 当前帧的底页是否透明；
-    ///   onScheduled: 主线程呈现所需的调度回执，nil 时沿用 Metal 的异步呈现。
-    /// - Returns: 是否成功提交。
+    /// 第二个输出是普通双页的右／下栏，或重叠时覆盖完整画布的卷面。
     func presentFolding(_ drag: PaperCornerDrag, drawable: CAMetalDrawable, ghostUnderPage: Bool = false,
+                        maximumDrawable: CAMetalDrawable? = nil, raisesCurl: Bool = false,
+                        onEndpoint: (@Sendable () -> Void)? = nil,
                         onScheduled: (@Sendable (Bool) -> Void)? = nil) -> Bool {
-        guard isActive, let index = availableSlot() else { return false }
+        guard isActive, maximumDrawable == nil || onScheduled != nil, let index = availableSlot() else { return false }
+        #if !targetEnvironment(simulator)
+        if let maximumDrawable, let onEndpoint {
+            drawable.addPresentedHandler { if $0.presentedTime > 0 { onEndpoint() } }
+            maximumDrawable.addPresentedHandler { if $0.presentedTime > 0 { onEndpoint() } }
+        }
+        #endif
         return encode(drag, texture: drawable.texture, drawable: drawable, slot: index, wait: false,
-                      ghostUnderPage: ghostUnderPage, onScheduled: onScheduled)
+                      ghostUnderPage: ghostUnderPage, spreadSheetOnly: spread && maximumDrawable != nil,
+                      maximumTexture: maximumDrawable?.texture, raisesCurl: raisesCurl,
+                      onScheduled: onScheduled, onEndpoint: onEndpoint)
+    }
+
+    /// 离屏验收独立纸叶；可用整幅输出与同一姿态的两栏逐像素对比，不改变旧快照的底图合成。
+    func renderSpreadSheet(_ drag: PaperCornerDrag, into texture: MTLTexture, maximumTexture: MTLTexture? = nil,
+                           ghostUnderPage: Bool = false) -> Bool {
+        guard let folding = foldingPresentation(drag), let index = availableSlot() else { return false }
+        return encode(folding, texture: texture, drawable: nil, slot: index, wait: true,
+                      ghostUnderPage: ghostUnderPage, spreadSheetOnly: true, maximumTexture: maximumTexture)
+    }
+
+    /// 离屏复用连翻的分层绘制，验收两张纸重叠时实际可见的像素。
+    func renderOverlappingCurl(_ drag: PaperCornerDrag, base: MTLTexture, raised: MTLTexture,
+                               ghostUnderPage: Bool = false) -> Bool {
+        guard let folding = foldingPresentation(drag), let index = availableSlot() else { return false }
+        return encode(folding, texture: base, drawable: nil, slot: index, wait: true,
+                      ghostUnderPage: ghostUnderPage, spreadSheetOnly: spread, maximumTexture: raised, raisesCurl: true)
     }
 
     /// - Parameter drag: 被测触点；返回 GPU 的真实绘制结果和提交／执行时间。只用于离屏验收，不进入原生手势路径。
@@ -306,10 +340,19 @@ final class PaperCornerMetalRenderer {
     /// - Parameters: drag: 抓取状态；texture: 输出纹理；drawable: 可选屏幕输出；slot: 空闲缓冲区；wait: 仅离屏验收同步等待。
     /// - Returns: 是否已提交；正常显示路径从不等待命令完成。
     private func encode(_ drag: PaperCornerDrag, texture: MTLTexture, drawable: CAMetalDrawable?, slot: Int, wait: Bool,
-                        ghostUnderPage: Bool = false, onScheduled: (@Sendable (Bool) -> Void)? = nil) -> Bool {
+                        ghostUnderPage: Bool = false, spreadSheetOnly: Bool = false, maximumTexture: MTLTexture? = nil,
+                        raisesCurl: Bool = false, onScheduled: (@Sendable (Bool) -> Void)? = nil,
+                        onEndpoint: (@Sendable () -> Void)? = nil) -> Bool {
         guard let current, let target, slots.indices.contains(slot) else { return false }
+        if spreadSheetOnly {
+            guard spreadCurlAxis == drag.axis, drag.effect == .curl, drag.page.size != drag.canvasSize else { return false }
+        }
+        let horizontal = axis == .horizontal
+        if let maximumTexture {
+            guard horizontal ? texture.height == maximumTexture.height : texture.width == maximumTexture.width else { return false }
+        }
         let start = CACurrentMediaTime()
-        buildVertices(drag)
+        let raisedStart = buildVertices(drag, spreadSheetOnly: spreadSheetOnly)
         let byteCount = vertices.count * MemoryLayout<Vertex>.stride
         guard !vertices.isEmpty, vertices.count <= maximumVertices, byteCount <= slots[slot].buffer.length,
               let command = context.queue.makeCommandBuffer() else { return false }
@@ -318,23 +361,52 @@ final class PaperCornerMetalRenderer {
             if let address = source.baseAddress { slots[slot].buffer.contents().copyMemory(from: address, byteCount: source.count) }
         }
         let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = texture; pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].clearColor = ghostUnderPage ? MTLClearColorMake(0, 0, 0, 0) : MTLClearColorMake(0, 0, 0, 1)
+        pass.colorAttachments[0].loadAction = .clear
+        let transparent = MTLClearColorMake(0, 0, 0, 0)
+        pass.colorAttachments[0].clearColor = spreadSheetOnly || ghostUnderPage ? transparent : MTLClearColorMake(0, 0, 0, 1)
         pass.colorAttachments[0].storeAction = .store
-        guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return false }
-        encoder.setRenderPipelineState(context.pipeline)
-        encoder.setVertexBuffer(slots[slot].buffer, offset: 0, index: 0)
         var viewport = SIMD2(Float(size.width), Float(size.height))
         var paper = color
-        if ghostUnderPage { paper.w = 0 }
-        encoder.setVertexBytes(&viewport, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
-        encoder.setFragmentBytes(&paper, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+        // 双页的材质 1 是随纸翻动的真实背面，不是单页幽灵层要挖空的底页。
+        if spreadSheetOnly { paper.w = 1 }
+        else if ghostUnderPage { paper.w = 0 }
         var backsideTextOpacity = self.backsideTextOpacity
-        encoder.setFragmentBytes(&backsideTextOpacity, length: MemoryLayout<Float>.stride, index: 1)
-        encoder.setFragmentTexture(current, index: 0); encoder.setFragmentTexture(target, index: 1)
-        encoder.setCullMode(.none)
-        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertices.count)
-        encoder.endEncoding()
+        func drawPanel(_ panel: MTLTexture, offset: Int, range: Range<Int>) -> Bool {
+            pass.colorAttachments[0].texture = panel
+            guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return false }
+            if let maximumTexture {
+                // 重叠时第二张纹理是整幅投影，第一张只保留起翻侧的平面。
+                let width = raisesCurl ? maximumTexture.width : (horizontal ? texture.width + maximumTexture.width : texture.width)
+                let height = raisesCurl ? maximumTexture.height : (horizontal ? texture.height : texture.height + maximumTexture.height)
+                encoder.setViewport(MTLViewport(originX: horizontal ? -Double(offset) : 0,
+                    originY: horizontal ? 0 : -Double(offset),
+                    width: Double(width), height: Double(height),
+                    znear: 0, zfar: 1))
+            }
+            encoder.setRenderPipelineState(context.pipeline)
+            encoder.setVertexBuffer(slots[slot].buffer, offset: 0, index: 0)
+            encoder.setVertexBytes(&viewport, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
+            encoder.setFragmentBytes(&paper, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+            encoder.setFragmentBytes(&backsideTextOpacity, length: MemoryLayout<Float>.stride, index: 1)
+            encoder.setFragmentTexture(current, index: 0); encoder.setFragmentTexture(target, index: 1)
+            encoder.setCullMode(.none)
+            if !range.isEmpty { encoder.drawPrimitives(type: .triangle, vertexStart: range.lowerBound, vertexCount: range.count) }
+            encoder.endEncoding()
+            return true
+        }
+        if raisesCurl {
+            guard let maximumTexture, drag.effect == .curl else { return false }
+            let pickupAtMaximum = (drag.inwardSign < 0) == (direction == .next)
+            let inset = horizontal ? maximumTexture.width - texture.width : maximumTexture.height - texture.height
+            guard drawPanel(texture, offset: pickupAtMaximum ? inset : 0, range: 0..<raisedStart) else { return false }
+            pass.colorAttachments[0].clearColor = transparent
+            guard drawPanel(maximumTexture, offset: 0, range: raisedStart..<vertices.count) else { return false }
+        } else {
+            let range = vertices.indices
+            guard drawPanel(texture, offset: 0, range: range) else { return false }
+            if let maximumTexture, !drawPanel(maximumTexture, offset: horizontal ? texture.width : texture.height,
+                                               range: range) { return false }
+        }
         if let drawable {
             #if !targetEnvironment(simulator)
             if collectsPresentationMetrics {
@@ -349,7 +421,12 @@ final class PaperCornerMetalRenderer {
             #endif
             if let onScheduled {
                 command.addScheduledHandler { onScheduled($0.status != .error) }
-                command.addCompletedHandler { if $0.status == .error { onScheduled(false) } }
+                command.addCompletedHandler {
+                    if $0.status == .error { onScheduled(false); return }
+                    #if targetEnvironment(simulator)
+                    onEndpoint?() // 模拟器没有可靠的呈现时间，两栏共用一次 GPU 完成回执。
+                    #endif
+                }
             } else {
                 command.present(drawable)
             }
@@ -365,17 +442,27 @@ final class PaperCornerMetalRenderer {
         return true
     }
 
-    /// - Parameter drag: 当前纸面；无返回值，复用顶点数组生成背景、轮廓阴影和有序正反面。
-    private func buildVertices(_ drag: PaperCornerDrag) {
+    /// - Parameters: drag: 当前纸面；spreadSheetOnly: 双页底图是否由外部提供。
+    /// - Returns: 卷面首顶点。平铺内容保留原纸序，圆柱、阴影和纸背一起越过旧纸。
+    private func buildVertices(_ drag: PaperCornerDrag, spreadSheetOnly: Bool) -> Int {
         vertices.removeAll(keepingCapacity: true)
         let page = CGRect(origin: .zero, size: size)
-        if drag.effect == .arch { buildArchVertices(drag, page: page); return }
-        if drag.translation == .zero { rectangle(page, material: 0); return }
-        let cross = axis == .horizontal ? drag.translation.y : drag.translation.x
-        if drag.progress == 1, cross == 0 { rectangle(page, material: 1); return }
-        if spread { rectangle(page, material: 0); rectangle(drag.page, material: 1) }
-        else { rectangle(page, material: 1) }
+        if drag.effect == .arch { buildArchVertices(drag, page: page); return vertices.count }
+        if drag.isCurlEndpoint {
+            // 回翻已交换纹理并倒放折面。展开时显示材料正面，折完仅显示关于书脊对称的目标半页。
+            var face = spreadSheetOnly ? drag.page : page
+            let folded = drag.translation != .zero
+            if folded, spreadSheetOnly { face.origin = CGPoint(x: size.width - face.maxX, y: size.height - face.maxY) }
+            rectangle(face, material: folded ? 1 : 0)
+            // 起始面在下；双页落定面在上。单页前翻的终点仅剩底页。
+            return spreadSheetOnly && folded == (direction == .next) ? 0 : vertices.count
+        }
+        if !spreadSheetOnly {
+            if spread { rectangle(page, material: 0); rectangle(drag.page, material: 1) }
+            else { rectangle(page, material: 1) }
+        }
         let patches = PaperCornerCurlGeometry.patches(for: drag, stripCount: strips)
+        var raisedStart = vertices.count
         var shadowPlaced = false
         for patch in patches {
             guard patch.source.count >= 3 else { continue }
@@ -392,7 +479,10 @@ final class PaperCornerMetalRenderer {
                     vertex(source.applying(patch.transform), uv: uvPoint, material: material, shade: Float(patch.shade))
                 }
             }
+            // 回翻在反向展开，正面已经属于正在落下的新页。
+            if direction == .next, !patch.back, patch.depth == 0 { raisedStart = vertices.count }
         }
+        return raisedStart
     }
 
     /// 拱页共用同一次约束求解的纸面与高度投影，不在逐帧路径重复建立几何。
@@ -445,6 +535,20 @@ final class PaperCornerMetalRenderer {
 @MainActor
 final class PaperCornerMetalView: UIView {
     override class var layerClass: AnyClass { CAMetalLayer.self }
+
+    /// 同一帧的落页半栏或全幅卷面，不单独追随触点或启动时钟。
+    final class LandingView: UIView {
+        override class var layerClass: AnyClass { CAMetalLayer.self }
+    }
+    private(set) var spreadLanding: LandingView?
+    private var pickupAtMaximum = false
+    private var raisesCurl = false
+    private var spreadEndpointReceipts = 0
+    var spreadEndpointReady: Bool { spreadEndpointReceipts == 0 }
+    override var isHidden: Bool {
+        didSet { spreadLanding?.isHidden = isHidden }
+    }
+
     private let renderer: PaperCornerMetalRenderer
     private let clock = ReaderDisplayLink()
     private struct FrameTarget: Equatable {
@@ -453,12 +557,15 @@ final class PaperCornerMetalView: UIView {
     }
     /// drawable 从取用队列移交给主线程后，只在主线程发起 CA 呈现。
     private struct ScheduledDrawable: @unchecked Sendable {
-        let value: CAMetalDrawable
+        let primary: CAMetalDrawable // 整幅或左／上栏
+        let maximum: CAMetalDrawable?
     }
     private var pending: FrameTarget?
     private var follower: PaperCornerDragFollower
     private(set) var submittedFrameCount = 0
     private(set) var submittedDrag: PaperCornerDrag?
+    /// 主线程每次有效提交回调一次，允许在同一图层事务内替换底图或接续收尾。
+    var onCornerSubmission: (() -> Void)?
     /// 追随已收敛且没有待提交姿态：之后不会再产生新提交。
     var framesExhausted: Bool { pending == nil }
     var requestedFramesPerSecond: Int? {
@@ -501,6 +608,48 @@ final class PaperCornerMetalView: UIView {
 
     private var ghostUnderPage = false
 
+    /// 普通双页按起落分栏；重叠时仅把新卷面放在旧纸上方，不抬高整页底图。
+    func installSpreadLanding(in container: UIView, pickupAtMaximum: Bool, axis: PageTurnAxis, raisesCurl: Bool = false) {
+        guard active, spreadLanding == nil, renderer.axis == axis, renderer.spreadCurlAxis != nil || raisesCurl, superview != nil,
+              let metal = layer as? CAMetalLayer else { return }
+        let landing = LandingView(frame: .zero)
+        guard let output = landing.layer as? CAMetalLayer else { return }
+        isOpaque = false
+        metal.presentsWithTransaction = true
+        landing.isUserInteractionEnabled = false
+        landing.isOpaque = false
+        landing.isHidden = isHidden
+        renderer.configure(output, synchronizesPresentation: true)
+        self.pickupAtMaximum = pickupAtMaximum
+        self.raisesCurl = raisesCurl
+        spreadLanding = landing
+        container.addSubview(landing)
+        layoutSpreadLanding(landing)
+    }
+
+    /// 安装时可能尚未挂窗。上窗后按同一个屏幕倍率重算分界，多出的一个像素留给右／下栏。
+    private func layoutSpreadLanding(_ landing: LandingView) {
+        guard let paper = superview, let container = landing.superview else { return }
+        let axis = renderer.axis
+        let scale = max(1, window?.screen.scale ?? container.window?.screen.scale ?? traitCollection.displayScale)
+        let length = axis == .horizontal ? paper.bounds.width : paper.bounds.height
+        let split = floor((length * scale).rounded() / 2) / scale
+        let halves = paper.bounds.divided(atDistance: split, from: axis == .horizontal ? .minXEdge : .minYEdge)
+        let pickup = renderer.spreadCurlAxis == nil ? paper.bounds : (pickupAtMaximum ? halves.remainder : halves.slice)
+        let lifted = raisesCurl ? paper.bounds : (pickupAtMaximum ? halves.slice : halves.remainder)
+        let destination = paper.convert(lifted, to: container)
+        if frame != pickup { frame = pickup }
+        if landing.frame != destination { landing.frame = destination }
+        func sizeDrawable(_ panel: UIView) {
+            guard let metal = panel.layer as? CAMetalLayer else { return }
+            let size = CGSize(width: max(1, (panel.bounds.width * scale).rounded()),
+                              height: max(1, (panel.bounds.height * scale).rounded()))
+            if metal.drawableSize != size { metal.drawableSize = size }
+        }
+        sizeDrawable(self)
+        sizeDrawable(landing)
+    }
+
     /// - Parameters: drag: 最新逻辑触点；followsTouch: 拖动时轻缓跟随，收尾直接使用已求得姿态。
     /// - Returns: 无返回值；中间过时目标直接覆盖，不排队重播。
     func update(_ drag: PaperCornerDrag, followsTouch: Bool = false) {
@@ -512,6 +661,12 @@ final class PaperCornerMetalView: UIView {
     }
     override func didMoveToWindow() {
         super.didMoveToWindow()
+        if let spreadLanding {
+            spreadLanding.isHidden = window == nil || isHidden
+            if window == nil {
+                frameRequestNumber &+= 1; acquiringDrawable = false; spreadEndpointReceipts = 0
+            } else { setNeedsLayout() }
+        }
         if window == nil { clock.stop() }
         else { startClockIfReady() }
     }
@@ -530,6 +685,7 @@ final class PaperCornerMetalView: UIView {
     }
     override func layoutSubviews() {
         super.layoutSubviews()
+        if let spreadLanding { layoutSpreadLanding(spreadLanding); return }
         if let metal = layer as? CAMetalLayer {
             let scale = window?.screen.scale ?? traitCollection.displayScale
             let size = CGSize(width: max(1, bounds.width * scale), height: max(1, bounds.height * scale))
@@ -539,7 +695,8 @@ final class PaperCornerMetalView: UIView {
 
     /// 幽灵收尾层外观：宿主视图与 Metal 图层转透明，底页区域由着色器写透明。无返回值。
     func setGhostUnderPage(_ on: Bool) {
-        guard ghostUnderPage != on else { return }
+        // 分层双页从第一帧就没有底图，接管时不必丢弃或重画在飞帧。
+        guard spreadLanding == nil || renderer.spreadCurlAxis == nil, ghostUnderPage != on else { return }
         ghostUnderPage = on
         if synchronizesPresentation, pending == nil, let folding = follower.current {
             // 底页换到下一层后，用同一姿态补交一张透明帧。
@@ -551,7 +708,30 @@ final class PaperCornerMetalView: UIView {
     /// 清理时钟和纹理；无参数及返回值。
     func invalidate() {
         active = false; beforeRender = nil; pending = nil; submittedDrag = nil; follower.reset(); clock.stop()
+        onCornerSubmission = nil
+        if let spreadLanding {
+            frameRequestNumber &+= 1; acquiringDrawable = false; spreadEndpointReceipts = 0
+            isHidden = true
+            spreadLanding.removeFromSuperview()
+            self.spreadLanding = nil
+        }
         drawableQueue.sync { renderer.invalidate() }
+    }
+
+    /// 只有当前请求的端点需要等呈现；下一帧、离窗或失效之后的回执不再计数。
+    private func trackSpreadEndpoint(_ drag: PaperCornerDrag, request: UInt) -> (@Sendable () -> Void)? {
+        guard spreadLanding != nil, drag.isCurlEndpoint else { spreadEndpointReceipts = 0; return nil }
+        #if targetEnvironment(simulator)
+        spreadEndpointReceipts = 1
+        #else
+        spreadEndpointReceipts = 2
+        #endif
+        return { [weak self] in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.active, self.frameRequestNumber == request, self.spreadEndpointReceipts > 0 else { return }
+                self.spreadEndpointReceipts -= 1
+            }
+        }
     }
 
     /// - Parameter elapsed: 可见帧推进秒数；只有成功提交画面后才保留进度，等待不产生隐藏快进。
@@ -574,31 +754,46 @@ final class PaperCornerMetalView: UIView {
         let renderer = renderer
         let ghostUnderPage = self.ghostUnderPage
         layoutIfNeeded()
+        let raisesCurl = self.raisesCurl
+        let primaryLayer: CAMetalLayer, maximumLayer: CAMetalLayer?
+        if let spreadLanding {
+            guard spreadLanding.window === window, let landing = spreadLanding.layer as? CAMetalLayer else { return }
+            let swap = !raisesCurl && pickupAtMaximum
+            primaryLayer = swap ? landing : metal
+            maximumLayer = swap ? metal : landing
+        } else { primaryLayer = metal; maximumLayer = nil }
         acquiringDrawable = true
         frameRequestNumber &+= 1
         let requestNumber = frameRequestNumber
         let renderedFollower = next
-        let synchronizesPresentation = self.synchronizesPresentation
+        let synchronizesPresentation = self.synchronizesPresentation || maximumLayer != nil
+        let onEndpoint = trackSpreadEndpoint(shown, request: requestNumber)
         let receive: @Sendable (Bool, ScheduledDrawable?) -> Void = { [weak self] submitted, drawable in
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
-                    guard let self, self.acquiringDrawable, self.frameRequestNumber == requestNumber else { return }
+                    guard let self, self.frameRequestNumber == requestNumber else { return }
+                    if !submitted { self.spreadEndpointReceipts = 0 }
+                    guard self.acquiringDrawable else { return }
                     self.acquiringDrawable = false
                     guard self.active, self.window != nil, submitted else { return }
                     if let drawable {
                         // 旧帧可能仍含完整底页，交给下一层之后只能呈现透明版本。
-                        guard self.ghostUnderPage == ghostUnderPage else { return }
+                        guard self.ghostUnderPage == ghostUnderPage,
+                              drawable.maximum == nil || self.spreadLanding?.window === self.window else {
+                            self.spreadEndpointReceipts = 0
+                            return
+                        }
                         CATransaction.begin()
                         CATransaction.setDisableActions(true)
-                        drawable.value.present()
-                        if self.isHidden { self.isHidden = false }
-                        CATransaction.commit()
-                    } else if self.isHidden {
+                        drawable.primary.present()
+                        drawable.maximum?.present()
+                    }
+                    if self.isHidden {
                         self.isHidden = false
                     }
                     self.follower = renderedFollower
                     self.submittedFrameCount += 1
-                    self.submittedDrag = renderer.interactivePresentation(shown)
+                    self.submittedDrag = self.renderer.interactivePresentation(shown)
                     if let newest = self.pending, newest != latest {
                         // 旧帧确实已呈现，从这一帧衔接到回执期间收到的新触点或收尾姿态。
                         self.follower.update(newest.drag, followsTouch: newest.followsTouch)
@@ -606,16 +801,20 @@ final class PaperCornerMetalView: UIView {
                         self.pending = nil
                     }
                     self.idleFrames = 0
+                    self.onCornerSubmission?()
+                    if drawable != nil { CATransaction.commit() }
                 }
             }
         }
         let request = DispatchWorkItem {
-            guard let drawable = metal.nextDrawable() else { receive(false, nil); return }
+            guard let drawable = primaryLayer.nextDrawable() else { receive(false, nil); return }
+            let maximum = maximumLayer?.nextDrawable()
+            guard maximumLayer == nil || maximum != nil else { receive(false, nil); return }
             if synchronizesPresentation {
-                let scheduled = ScheduledDrawable(value: drawable)
-                let submitted = renderer.presentFolding(shown, drawable: drawable, ghostUnderPage: ghostUnderPage) { ready in
-                    receive(ready, scheduled)
-                }
+                let scheduled = ScheduledDrawable(primary: drawable, maximum: maximum)
+                let submitted = renderer.presentFolding(shown, drawable: drawable, ghostUnderPage: ghostUnderPage,
+                    maximumDrawable: maximum, raisesCurl: raisesCurl, onEndpoint: onEndpoint,
+                    onScheduled: { ready in receive(ready, scheduled) })
                 if !submitted { receive(false, nil) }
             } else {
                 receive(renderer.presentFolding(shown, drawable: drawable, ghostUnderPage: ghostUnderPage), nil)

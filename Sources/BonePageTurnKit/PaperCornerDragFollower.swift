@@ -135,8 +135,26 @@ struct PaperCornerDragFollower {
     /// - Parameter elapsed: 可见帧间隔秒数。非法值忽略，单帧推进受帧时间预算约束。
     /// - Returns: 无返回值；沿用既有三次 ease-out，从当前姿态经过中间帧准确到达目标。
     mutating func advance(elapsed: TimeInterval) {
+        guard followsTouch, elapsed.isFinite, elapsed > 0, !isSettled, let previous = current else { return }
+        let before = self.elapsed
+        advanceCurve(elapsed: elapsed)
+        guard previous.effect == .curl, let proposed = current else { return }
+        let returning = direction == .previous && Self.isHorizontalSinglePageCurl(previous)
+        let step = returning ? min(elapsed, 1.0 / 60) : elapsed
+        // 回翻轻拖从屏外展开。短行程相应降低峰速，使不同起手位置的可见节奏接近。
+        let scale = returning && isShortGripApproach ? max(0.6, 1 - (target?.progress ?? 0)) : 1
+        let limit = CurlScreenLimit(material: previous, elapsed: step * Double(scale))
+        let fraction = limit.fraction { previous.interpolatedCurl(to: proposed, fraction: $0) }
+        if fraction < 1 {
+            current = previous.interpolatedCurl(to: proposed, fraction: fraction)
+            self.elapsed = before + (self.elapsed - before) * Double(fraction)
+        }
+    }
+
+    /// 原始追随曲线。显示端必须通过 advance 再施加屏幕投影限制。
+    mutating func advanceCurve(elapsed: TimeInterval) {
         guard followsTouch, elapsed.isFinite, elapsed > 0, !isSettled,
-              let start, let target else { return }
+              let start, var target else { return }
         let totalDuration = leadingDuration + duration
         let rate = direction == .previous && Self.isHorizontalSinglePageCurl(target) ? Self.returningFollowRate : 1
         // 允许 60 Hz 正常帧应用完整倍率，掉帧后也只走到单帧预算上限。
@@ -151,8 +169,13 @@ struct PaperCornerDragFollower {
             let remainder = 1 - t
             fraction = 1 - (1 - leadingFraction) * remainder * remainder * remainder
         }
-        var point = CGPoint(x: start.gripPosition.x + (target.gripPosition.x - start.gripPosition.x) * fraction,
-                            y: start.gripPosition.y + (target.gripPosition.y - start.gripPosition.y) * fraction)
+        let destination = target.gripPosition
+        if let anchor = target.panAnchor {
+            let old = start.axis == .horizontal ? start.gripOrigin.y : start.gripOrigin.x
+            target.panAnchor = old + (anchor - old) * fraction
+        }
+        var point = CGPoint(x: start.gripPosition.x + (destination.x - start.gripPosition.x) * fraction,
+                            y: start.gripPosition.y + (destination.y - start.gripPosition.y) * fraction)
         if let guided = guidedReturnPose(for: target, at: point) {
             guard abs(returningAngleStartOffset) > 1e-6 else { current = guided; return }
             // 重定向从上帧实际姿态起步。与新目标曲线的差值在本段内收敛。

@@ -123,10 +123,10 @@ final class CornerMetalRenderingTests: XCTestCase {
                     let target = page(marked: false)
                     let written = try PaperTransitionView(currentView: page(marked: true), targetView: target,
                         effect: .curl, direction: .next, spine: sign < 0 ? .minimum : .maximum,
-                        options: .standard, axis: axis, cornerDriven: true)
+                        options: .init(showsCurlBacksideText: true), axis: axis, cornerDriven: true)
                     let blank = try PaperTransitionView(currentView: page(marked: false), targetView: target,
                         effect: .curl, direction: .next, spine: sign < 0 ? .minimum : .maximum,
-                        options: .standard, axis: axis, cornerDriven: true)
+                        options: .init(showsCurlBacksideText: true), axis: axis, cornerDriven: true)
                     defer { written.invalidateResources(); blank.invalidateResources() }
                     let seed = try XCTUnwrap(PaperCornerDrag(size: size, axis: axis, spread: false, inwardSign: sign, origin: origin))
                     for pull: CGFloat in [0.2, 0.4, 0.65] {

@@ -75,7 +75,7 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
     public var shouldHandleTap: ((CGPoint) -> Bool)?
     /// 仅通知中心点击位置，不承担菜单等业务。
     public var onCenterTap: ((CGPoint) -> Void)?
-    /// 开启后，单页仿真及立体纸页支持同向叠放。已松手的纸页按各自的姿态与时长收尾。
+    /// 开启后，仿真及立体纸页均支持单双页同向叠放，已松手的纸面独立收尾。
     /// 涉及换向、回弹、纸面准备或叠层占满时，新意图入队依序续接。
     public var handsOverActiveTransitionOnNewIntent = false
     /// 回翻（上一页）在点击和宿主二维输入时的额外折痕偏向，占画布横跨边长的比例，范围 0...0.5，默认 0。
@@ -146,14 +146,14 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
         var curlPanProgress: CGFloat?
         /// 单页立体纸页按本次抓取点判定中线，不保留回拖前的最远位置。
         var bookContactReachedMidpoint = false
-        var bookStroke: PaperBookTurnMotion.Stroke?
+        var paperStroke: PaperBookTurnMotion.Stroke?
         var cornerDrag: PaperCornerDrag?
         /// 点击回翻注入的固定斜向折痕意图；收尾中段经过斜向弧线，起点与落点仍由原收尾定义保证。
         var slantIntent: PaperCornerDrag? = nil
         /// 整页 GPU 效果的原点（页面坐标）：起火点／落墨点／裂源；由触点注入，水墨与破冰随手指移动。
         var effectOrigin: CGPoint? = nil
         var isDiscreteTurn = false
-        var replaysReleasedBookPan = false
+        var replaysReleasedPan = false
     }
     /// 收尾动画的目标结果；接管时按它落定，不能让取消动画被误提交。
     private var settlingCompletion: Bool?
@@ -220,7 +220,7 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
 
         /// 主纸页和已移交的纸页走同一段进度曲线与提交门禁。
         @MainActor
-        mutating func advance(elapsed time: TimeInterval, in paper: PaperTransitionView?) -> CGFloat? {
+        mutating func advance(elapsed time: TimeInterval, in paper: PaperTransitionView?, direction: PageTurnDirection) -> CGFloat? {
             guard resolveCornerStart(in: paper),
                   let step = frameGate.step(elapsed: time, submittedFrameCount: paper?.paperReleaseSubmissionCount ?? 0,
                                             framesExhausted: paper?.nativeFramesExhausted ?? true) else { return nil }
@@ -232,7 +232,20 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
                 }
                 return bookMotion.blend(at: CGFloat(elapsed / duration))
             }
-            elapsed = min(duration, elapsed + step)
+            if let cornerStart, cornerStart.effect == .curl {
+                let previous = elapsed
+                let next = min(duration, previous + min(step, PaperCornerDragFollower.maximumFrameStep))
+                let duration = duration, completed = completed, intent = cornerIntent
+                func material(_ fraction: CGFloat) -> PaperCornerDrag {
+                    let t = previous + (next - previous) * Double(fraction)
+                    let blend = PagedReaderViewController.fullPagePaperBlend(at: CGFloat(t / duration))
+                    let pose = cornerStart.released(completed: completed, fraction: blend, direction: direction, angleIntent: intent)
+                    return pose.foldingPresentation(direction: direction, size: pose.canvasSize,
+                                                    spread: pose.page.size != pose.canvasSize) ?? pose
+                }
+                let fraction = CurlScreenLimit(material: material(0), elapsed: step).fraction(material)
+                elapsed = fraction == 1 ? next : previous + (next - previous) * Double(fraction)
+            } else { elapsed = min(duration, elapsed + step) }
             return PagedReaderViewController.fullPagePaperBlend(at: CGFloat(elapsed / duration))
         }
     }
@@ -276,7 +289,7 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
                 }
                 return
             }
-            guard let blend = release.advance(elapsed: elapsed, in: paperView) else { return }
+            guard let blend = release.advance(elapsed: elapsed, in: paperView, direction: direction) else { return }
             let progress = release.start + (release.target - release.start) * blend
             let drag = release.cornerStart?.released(completed: release.completed, fraction: blend,
                 direction: direction, angleIntent: release.cornerIntent)
@@ -324,7 +337,7 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
         let origin: CGPoint
         let pickupCrossSlope: CGFloat?
         var location: CGPoint
-        var bookStroke: PaperBookTurnMotion.Stroke?
+        var paperStroke: PaperBookTurnMotion.Stroke?
         var release: PanRelease?
     }
     private enum QueuedTurn {
@@ -603,7 +616,7 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
         publishReadingStatus()
     }
 
-    /// 发起相邻翻页。可独立合成的单页仿真可叠加，其他意图依序接续。
+    /// 发起相邻翻页。可独立合成的同向纸面可叠加，其他意图依序接续。
     /// - Parameters: direction: 内容逻辑方向；animated: 本次是否播放已配置效果。
     /// - Returns: 是否接受请求；过渡中最多暂存 32 笔，邻页在实际播放时查询。
     @discardableResult
@@ -688,8 +701,10 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
         defer { drainingDiscreteTurns = false }
         while let intent = queuedDiscreteTurns.first {
             if pending != nil || !ghostReleases.isEmpty {
-                // 立体纸页腾出层位或提交首帧后，可接上队头的同向意图。
-                guard paperEffect == .bookTurn, handsOverActiveTransitionOnNewIntent, !interactiveDragActive,
+                // 腾出层位或提交首帧后，可接上队头的同向手势。
+                // 已按串行方式接受的离散请求不能在队列排空时被转成手势叠层。
+                if paperEffect == .curl, case .discrete = intent { return }
+                guard paperEffect == .bookTurn || paperEffect == .curl, handsOverActiveTransitionOnNewIntent, !interactiveDragActive,
                       intent.isAnimated, !UIAccessibility.isReduceMotionEnabled,
                       canStartOnRetainedPaper(intent.direction, animates: true),
                       pending == nil || canRetainActiveRelease(for: intent.direction) else { return }
@@ -740,8 +755,11 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
             guard handsOverActiveTransitionOnNewIntent, paperView.hasBookSheet,
                   !paperView.hasLiveNativePagePresentation || paperView.lastBookSubmission != nil else { return false }
         } else {
-            guard configuration.layout == .single, paperView.isCornerDriven,
-                  !paperView.isPreparingCornerTextures else { return false }
+            guard paperView.isCornerDriven, !paperView.isPreparingCornerTextures else { return false }
+            if configuration.layout == .spread {
+                guard handsOverActiveTransitionOnNewIntent, paperView.usesSharedBackdrop,
+                      !paperView.hasLiveNativeCornerPresentation || paperView.submittedCornerDrag != nil else { return false }
+            }
         }
         return canStartOnRetainedPaper(direction, animates: true)
     }
@@ -868,7 +886,10 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
                                     cornerPoint: point, prefersFlatTurn: prefersFlatTurn, nativePan: nativePan)
         guard started, let transitionID = pending?.transition.id else { return false }
         interactiveDragActive = true
-        if nativePan { pending?.curlPanProgress = 0 }
+        if nativePan {
+            pending?.curlPanProgress = 0
+            pending?.paperStroke = .init(at: point)
+        }
         else { updateInteractiveTurn(to: point) }
         return isActive && pending?.transition.id == transitionID
     }
@@ -1004,7 +1025,7 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
         pending = Pending(page: page, transition: transition, cornerDrag: cornerDrag)
         pending?.effectOrigin = paperEffect?.isWholePageMetalEffect == true ? cornerPoint : nil
         if paperEffect == .bookTurn, let cornerPoint {
-            pending?.bookStroke = .init(at: cornerPoint)
+            pending?.paperStroke = .init(at: cornerPoint)
             pending?.effectOrigin = CGPoint(x: cornerPoint.x - view.bounds.minX, y: cornerPoint.y - view.bounds.minY)
         }
         if animationDiagnosticsEnabled {
@@ -1060,10 +1081,10 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
         pending?.progress = progress
         pending?.bookContactReachedMidpoint = false
         if paperEffect == .bookTurn, let touch, let direction = pending?.transition.direction,
-           var stroke = pending?.bookStroke, var origin = pending?.effectOrigin {
+           var stroke = pending?.paperStroke, var origin = pending?.effectOrigin {
             let bounds = view.bounds
             stroke.move(to: touch)
-            pending?.bookStroke = stroke
+            pending?.paperStroke = stroke
             // 只有曲面使用虚拟抓取高度；反解纸边和松手仍使用真实指尖。
             origin.y = bounds.height * stroke.grip(for: direction)
             pending?.effectOrigin = origin
@@ -1109,6 +1130,13 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
             guard let progress = CurlPanMotion.progress(touch: local, drag: drag) else { return }
             panProgress = progress
             drag.trackPanAngle(to: local, pickupCrossSlope: pickupCrossSlope)
+            if var stroke = pending?.paperStroke {
+                stroke.move(to: point, axis: axis)
+                pending?.paperStroke = stroke
+                if drag.panAnchor != nil || !drag.prefersFlatTurn || pickupCrossSlope != nil {
+                    drag.alignPan(to: local, slope: stroke.curlSlope, direction: direction)
+                }
+            }
         }
         guard let moved = drag.moved(to: local, direction: direction) else { return }
         // 宿主直接驱动的回翻沿用其提供的绝对触点及斜向偏向。
@@ -1193,7 +1221,7 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
         paperView = nil
         paperRelease = nil
         ghostReleases.append(driver)
-        overlay.beginGhostRelease(showsUnderPage: overlay.hasBookSheet || direction == .previous)
+        overlay.beginGhostRelease(showsUnderPage: overlay.usesSharedBackdrop || direction == .previous)
         if isFinished {
             overlay.stopNativeRelease()
         } else if usesDisplayLinkForPaperAnimation,
@@ -1203,12 +1231,12 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
     }
 
     private func removeFinishedPaperRelease(_ driver: GhostReleaseDriver) {
-        if driver.viewForZOrder.hasBookSheet || driver.direction == .previous {
+        if driver.viewForZOrder.usesSharedBackdrop || driver.direction == .previous {
             // 后一笔先落平时暂留其纸面，直到同一叠层中更早的纸页全部落定。
             while let oldest = ghostReleases.first, oldest.isFinished {
                 ghostReleases.removeFirst().invalidate()
             }
-            if paperEffect == .bookTurn { refreshBookBackdrop() }
+            if configuration.layout == .spread || paperEffect == .bookTurn { refreshBookBackdrop() }
             else { (ghostReleases.first?.viewForZOrder ?? paperView)?.showBackdropIfNeeded() }
         } else {
             ghostReleases.removeAll { $0 === driver }
@@ -1324,10 +1352,9 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
             let initialSwipe = abs(position) >= 4 || velocity == 0 ? translation : speed
             let initialMotion = axis == .horizontal ? initialSwipe.x : initialSwipe.y
             if (startsCurl || startsBook), !initialMotion.isFinite || initialMotion == 0 { return }
-            let pickupCrossSlope = startsCurl && configuration.layout == .single
+            let pickupCrossSlope = startsCurl
                 ? CurlPanMotion.pickupCrossSlope(initialSwipe, axis: axis) : nil
-            if (startsBook || (startsCurl && configuration.layout == .single)),
-               handsOverActiveTransitionOnNewIntent, !UIAccessibility.isReduceMotionEnabled {
+            if startsCurl || (startsBook && handsOverActiveTransitionOnNewIntent && !UIAccessibility.isReduceMotionEnabled) {
                 guard !interactiveDragActive else { return }
                 let location = pan.location(in: view)
                 let origin = CGPoint(x: min(view.bounds.maxX, max(view.bounds.minX, location.x - translation.x)),
@@ -1340,12 +1367,11 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
                         try validateQueuedTurnStart()
                         guard queuedDiscreteTurns.count < maximumQueuedDiscreteTurns else { return }
                         recordTurnIntent()
-                        if !queuedDiscreteTurns.isEmpty || !canStartOnRetainedPaper(direction, animates: true)
+                        if !handsOverActiveTransitionOnNewIntent || UIAccessibility.isReduceMotionEnabled
+                            || !queuedDiscreteTurns.isEmpty || !canStartOnRetainedPaper(direction, animates: true)
                             || (pending != nil && !canRetainActiveRelease(for: direction)) {
-                            if startsBook {
-                                input.bookStroke = .init(at: origin)
-                                input.bookStroke?.move(to: touch)
-                            }
+                            input.paperStroke = .init(at: origin)
+                            input.paperStroke?.move(to: touch, axis: axis)
                             queuedDiscreteTurns.append(.paperPan(input))
                             queuedPaperPanID = input.id
                             recordAnimationDiagnostic(.queued)
@@ -1399,7 +1425,7 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
             if let id = queuedPaperPanID, let index = queuedPaperPanIndex(id),
                case .paperPan(var input) = queuedDiscreteTurns[index] {
                 input.location = CGPoint(x: input.origin.x + translation.x, y: input.origin.y + translation.y)
-                input.bookStroke?.move(to: input.location)
+                input.paperStroke?.move(to: input.location, axis: axis)
                 if pan.state == .ended {
                     input.release = panRelease(translation: translation, speed: speed, direction: input.direction)
                     queuedPaperPanID = nil
@@ -1477,25 +1503,25 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
         let startsCurl = paperEffect == .curl
         guard try beginInteractiveTurn(input.direction, at: input.origin, prefersFlatTurn: startsCurl, nativePan: startsCurl) else { return }
         let id = pending?.transition.id
+        if let stroke = input.paperStroke { pending?.paperStroke = stroke }
         if startsCurl {
             updateInteractiveTurn(to: input.location, nativePan: true, pickupCrossSlope: input.pickupCrossSlope)
         } else {
-            if let stroke = input.bookStroke { pending?.bookStroke = stroke }
             let distance = input.location.x - input.origin.x
             updateInteractiveTurn(displacement: distance * (input.direction == .next ? forwardSign : -forwardSign),
                                   touch: input.location)
         }
         guard let release = input.release, let id, pending?.transition.id == id else { return }
-        if !startsCurl, usesDisplayLinkForPaperAnimation,
-           paperView?.waitForBookDragTarget({ [weak self] in
+        if usesDisplayLinkForPaperAnimation,
+           paperView?.waitForPaperDragTarget({ [weak self] in
                guard let self, self.pending?.transition.id == id else { return }
-               self.pending?.replaysReleasedBookPan = false
+               self.pending?.replaysReleasedPan = false
                self.endInteractiveTurn(release)
                if !self.queuedDiscreteTurns.isEmpty {
                    DispatchQueue.main.async { [weak self] in self?.drainDiscreteTurns() }
                }
            }) == true {
-            pending?.replaysReleasedBookPan = true
+            pending?.replaysReleasedPan = true
             interactiveDragActive = false
         } else {
             endInteractiveTurn(release)
@@ -1722,7 +1748,7 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
                 paperView.update(progress: pending.progress, pageOrigin: pending.effectOrigin,
                                  cornerDrag: pending.cornerDrag, followsTouch: !isSettling &&
                                     (paperEffect != .bookTurn || (paperEffect == .bookTurn &&
-                                        (interactiveDragActive || pending.replaysReleasedBookPan))))
+                                        (interactiveDragActive || pending.replaysReleasedPan))))
             }
         } else if usesSlide {
             let sign: CGFloat = pending.transition.direction == .next ? forwardSign : -forwardSign
@@ -1880,18 +1906,22 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
         overlay.setPagePresentationMetricsEnabled(animationDiagnosticsEnabled)
         overlay.frame = view.bounds
         if overlay.usesLiveCornerBackdrop { overlay.isUserInteractionEnabled = scrollInteractionIDs.isEmpty }
-        // 双页连翻按书脊分层：起翻侧在旧纸下方，落页侧反序叠到旧纸上方。
+        if effect == .curl, configuration.layout == .spread, handsOverActiveTransitionOnNewIntent {
+            overlay.prepareSpreadCurl(in: view, pickupAtMaximum: bookPickupOnRight(transition.direction))
+        }
+        // 未翻起的正文仍在旧纸下面；仿真的卷面跨越书脊，必须独立放在旧纸上面。
         if stacksNewSheetUnderOld(transition.direction),
            let lowestGhost = ghostReleases.last?.viewForZOrder, lowestGhost.superview === view {
             view.insertSubview(overlay, belowSubview: lowestGhost)
+            if effect == .curl { overlay.raiseCurlAboveRetainedSheets(in: view) }
             if effect == .bookTurn, configuration.layout == .spread {
                 overlay.installBookLanding(in: view, pickupOnRight: bookPickupOnRight(transition.direction))
             }
         } else {
-            if !ghostReleases.isEmpty, effect != .bookTurn { overlay.useMovingSheetOnly() }
+            if !ghostReleases.isEmpty, !overlay.usesSharedBackdrop { overlay.useMovingSheetOnly() }
             view.addSubview(overlay)
         }
-        if overlay.hasBookSheet {
+        if overlay.usesSharedBackdrop {
             overlay.onFirstBookFrame { [weak self] in
                 guard let self else { return }
                 self.refreshBookBackdrop()
@@ -1922,17 +1952,17 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
     }
 
     private func stacksNewSheetUnderOld(_ direction: PageTurnDirection) -> Bool {
-        direction == .next || (paperEffect == .bookTurn && configuration.layout == .spread)
+        direction == .next || (configuration.layout == .spread && (paperEffect == .bookTurn || paperEffect == .curl))
     }
 
     private func bookPickupOnRight(_ direction: PageTurnDirection) -> Bool {
-        (configuration.readingOrder == .leftToRight) == (direction == .next)
+        (axis == .vertical || configuration.readingOrder == .leftToRight) == (direction == .next)
     }
 
     /// 已落平的一侧来自最早的书组，揭开的一侧由最近一笔提供。
     private func refreshBookBackdrop() {
-        guard paperEffect == .bookTurn else { return }
-        let activeSheet = paperView.flatMap { $0.hasBookSheet ? $0 : nil }
+        guard paperEffect == .bookTurn || (paperEffect == .curl && configuration.layout == .spread) else { return }
+        let activeSheet = paperView.flatMap { $0.usesSharedBackdrop ? $0 : nil }
         let oldest = ghostReleases.first?.viewForZOrder ?? activeSheet
         let newest = activeSheet ?? ghostReleases.last?.viewForZOrder
         guard let oldest, let newest, let settled = oldest.currentSnapshot, let uncovered = newest.bookUnderPage,
@@ -1948,7 +1978,7 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
             bookBackdrop = backdrop
         }
         backdrop.update(settled: settled, uncovered: uncovered, spread: configuration.layout == .spread,
-                        workingSideIsRight: bookPickupOnRight(direction), direction: direction)
+                        workingSideIsRight: bookPickupOnRight(direction), direction: direction, axis: axis)
     }
 
     /// - Parameter elapsed: 帧间秒数；单帧最多计入 0.1 秒，控制后台积压。
@@ -1963,14 +1993,15 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
             finishPaperRelease(release, reason: terminalReady ? nil : .finalFrameTimeout)
             return
         }
-        guard let blend = release.advance(elapsed: elapsed, in: paperView) else {
+        guard let direction = pending?.transition.direction,
+              let blend = release.advance(elapsed: elapsed, in: paperView, direction: direction) else {
             paperRelease = release
             recordAnimationDiagnostic(.waitingForFrame)
             return
         }
         paperRelease = release
         pending?.progress = release.start + (release.target - release.start) * blend
-        if let drag = release.cornerStart, let direction = pending?.transition.direction {
+        if let drag = release.cornerStart {
             pending?.cornerDrag = drag.released(completed: release.completed, fraction: blend, direction: direction,
                                                 angleIntent: release.cornerIntent)
         }
@@ -1993,7 +2024,7 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
 
     private func finishPaperRelease(_ release: PaperRelease, reason: PageTurnAnimationDiagnostic.EndReason? = nil) {
         if release.completed, let direction = pending?.transition.direction, !ghostReleases.isEmpty,
-           direction == .previous || paperView?.hasBookSheet == true {
+           direction == .previous || paperView?.usesSharedBackdrop == true {
             retainPaperRelease(release, direction: direction, isFinished: true)
         }
         paperClock.stop()

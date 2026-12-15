@@ -116,7 +116,7 @@ final class CornerCurlContainerTests: XCTestCase {
     /// - Parameter reader: 已进入收尾的容器。
     /// - Returns: 无返回值；推进一秒并额外检查过期 tick 不会重复交付终态。
     private func finishAnimation(_ reader: PagedReaderViewController) {
-        for _ in 0..<10 { reader.advancePaperAnimation(elapsed: 0.1) }
+        for _ in 0..<60 { reader.advancePaperAnimation(elapsed: 1.0 / 60) }
     }
 
     /// - Parameter view: 真实纸张 overlay。
@@ -399,8 +399,8 @@ final class CornerCurlContainerTests: XCTestCase {
         }
     }
 
-    /// 无参数；触点卷页收尾小幅延长，短拖与完成仍准时落定，旧标量时序保持原样。无返回值。
-    func testCornerReleaseIsSlightlySlowerWithoutChangingScalarTiming() throws {
+    /// 斜角收尾按投影速度推进；无角点的标量输入保留原来时序。
+    func testCornerReleaseLimitsScreenTravelWithoutChangingScalarTiming() throws {
         for completed in [false, true] {
             let reader = try reader(); defer { reader.invalidate() }
             let target = try content("target", layout: .single, axis: .horizontal, order: .leftToRight)
@@ -411,14 +411,21 @@ final class CornerCurlContainerTests: XCTestCase {
             XCTAssertTrue(try reader.beginInteractiveTurn(.next, at: origin))
             reader.updateInteractiveTurn(to: completed ? CGPoint(x: 100, y: 130) : CGPoint(x: 230, y: 245))
             reader.endInteractiveTurn(velocity: 0)
-            reader.advancePaperAnimation(elapsed: 0.1)
-            if completed {
-                reader.advancePaperAnimation(elapsed: 0.1)
-                reader.advancePaperAnimation(elapsed: 0.1)
-            } else { reader.advancePaperAnimation(elapsed: 0.03) }
-            XCTAssertTrue(reader.isTransitioning, "比此前的快速收尾稍慢，不能提前结束")
-            reader.advancePaperAnimation(elapsed: 0.1)
-            XCTAssertFalse(reader.isTransitioning, "轻缓收尾不能变成长时间等待")
+            let sheet = try XCTUnwrap(reader.activePaperView)
+            var previous = try XCTUnwrap(sheet.cornerDrag)
+            var ticks = 0
+            while reader.isTransitioning, ticks < 42 {
+                reader.advancePaperAnimation(elapsed: 1.0 / 60)
+                ticks += 1
+                let shown = sheet.cornerDrag ?? previous.released(completed: completed, fraction: 1)
+                let allowed = CurlScreenLimit(material: previous, elapsed: 1.0 / 60)
+                XCTAssertEqual(allowed.fraction { _ in shown }, 1, "第 \(ticks) 帧超出纸边限速")
+                if reader.isTransitioning { XCTAssertNotEqual(previous, shown, "曲面不能停在中间帧") }
+                previous = shown
+            }
+            XCTAssertGreaterThan(ticks, completed ? 18 : 7)
+            XCTAssertLessThanOrEqual(ticks, completed ? 39 : 14)
+            XCTAssertFalse(reader.isTransitioning)
             XCTAssertEqual(reader.currentPage.identity.unitID, completed ? "target" : "current")
             assertEvents(events, completed: completed)
         }

@@ -117,7 +117,7 @@ final class ReaderScrollHandoffTests: XCTestCase {
         XCTAssertFalse(item.scroll.isHidden, "隐藏原视图会被 UIKit 取消现有 pan")
         XCTAssertEqual(item.reader.activePaperView?.hasResources, true)
         end(item, x: -160)
-        for _ in 0..<10 { item.reader.advancePaperAnimation(elapsed: 0.1) }
+        for _ in 0..<60 { item.reader.advancePaperAnimation(elapsed: 1.0 / 60) }
         XCTAssertEqual(item.reader.currentPage.identity.unitID, "b")
         XCTAssertNil(item.reader.activePaperView)
         XCTAssertTrue(item.scroll.bounces)

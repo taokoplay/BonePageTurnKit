@@ -32,8 +32,9 @@ enum PaperBookTurnMotion {
 
         init(at origin: CGPoint) { last = origin }
 
-        mutating func move(to point: CGPoint) {
-            let dx = point.x - last.x, dy = point.y - last.y
+        mutating func move(to point: CGPoint, axis: PageTurnAxis = .horizontal) {
+            let dx = axis == .horizontal ? point.x - last.x : point.y - last.y
+            let dy = axis == .horizontal ? point.y - last.y : point.x - last.x
             let distance = hypot(dx, dy)
             guard distance.isFinite, distance > 0 else { return }
             last = point
@@ -43,7 +44,13 @@ enum PaperBookTurnMotion {
             tangent.y = keep * tangent.y + weight * dy
         }
 
-        /// 将滑线角度映射到曲面的虚拟抓取高度。回翻倒放曲面，RTL 由绘制端镜像。
+        /// 仿真使用最近滑线的斜度，起手响应另由 CurlPanMotion 控制。
+        var curlSlope: CGFloat {
+            let slope = tangent.y / max(0.4, tangent.x)
+            return abs(slope) <= tan(tiltDeadZone) ? 0 : min(1, max(-1, slope))
+        }
+
+        /// 立体纸页以虚拟抓取高度控制倾角。回翻倒放曲面，RTL 由绘制端镜像。
         func grip(for direction: PageTurnDirection) -> CGFloat {
             let angle = atan2(tangent.y, max(0.4, tangent.x))
             let tilt = min(1, max(0, abs(angle) - tiltDeadZone) / (maximumTilt - tiltDeadZone))

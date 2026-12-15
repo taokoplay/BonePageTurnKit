@@ -88,9 +88,9 @@ final class RapidCurlChainingTests: XCTestCase {
     /// - Parameter reader: 已松手容器。
     /// - Returns: 无返回值，过期额外 tick 也不能重复提交。
     private func finish(_ reader: PagedReaderViewController) {
-        for _ in 0..<60 {
-            reader.advanceGhostReleases(elapsed: 0.1)
-            reader.advancePaperAnimation(elapsed: 0.1)
+        for _ in 0..<360 {
+            reader.advanceGhostReleases(elapsed: 1.0 / 60)
+            reader.advancePaperAnimation(elapsed: 1.0 / 60)
         }
     }
 
@@ -355,7 +355,7 @@ final class RapidCurlChainingTests: XCTestCase {
                     XCTAssertEqual(queried, [2], "后续页面应在上一页完整落定后才查询")
                     XCTAssertEqual(events.count, 2, "连点期间只交付开始与翻定，不能提前交付终态")
                 }
-                for _ in 0..<20 { reader.advancePaperAnimation(elapsed: 0.1) }
+                for _ in 0..<120 { reader.advancePaperAnimation(elapsed: 1.0 / 60) }
                 XCTAssertEqual(reader.currentPage.identity.unitID, "3")
                 XCTAssertEqual(queried, [2, 3, 4])
                 assertTerminals(events, results: [true, true, true])

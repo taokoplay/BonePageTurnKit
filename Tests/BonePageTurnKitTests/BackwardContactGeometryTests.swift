@@ -55,11 +55,16 @@ final class BackwardContactGeometryTests: XCTestCase {
                 XCTAssertEqual(follower.current, initial, "新触点不能立即跳成半张已展开页")
                 var last = initial.gripPosition
                 var intermediate = 0
-                let timeLimit = axis == .horizontal ? 0.62 : 0.25
+                // 两个方向都要为卷边进入画布和纸背扫过留出屏幕限速时间。
+                let timeLimit = axis == .horizontal ? 0.62 : 0.25 + PaperCornerDragFollower.animationDuration
+                var previousArea = try XCTUnwrap(PaperCornerCurlGeometry.visiblePaperFraction(for: initial, stripCount: 32))
                 let maximumStep = axis == .horizontal ? size.width * 12 / fps + 1e-6 : 180
                 for _ in 0..<Int(fps * timeLimit) {
                     follower.advance(elapsed: 1 / fps)
                     let shown = try XCTUnwrap(follower.current)
+                    let area = try XCTUnwrap(PaperCornerCurlGeometry.visiblePaperFraction(for: shown, stripCount: 32))
+                    XCTAssertLessThanOrEqual(abs(area - previousArea), 4 / fps + 1e-6)
+                    previousArea = area
                     if shown != initial && shown != target { intermediate += 1 }
                     XCTAssertLessThanOrEqual(hypot(shown.gripPosition.x - last.x, shown.gripPosition.y - last.y), maximumStep)
                     let reported = try XCTUnwrap(shown.interactivePresentation(direction: .previous, size: size, spread: false))

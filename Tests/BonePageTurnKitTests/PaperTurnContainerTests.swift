@@ -93,9 +93,9 @@ final class PaperTurnContainerTests: XCTestCase {
         return result
     }
 
-    /// - Parameter reader: 正在收尾的容器；最多推进一秒，真实每帧入口仍限制为 0.1 秒。
+    /// - Parameter reader: 正在收尾的容器；按 60 Hz 推进一秒，避免把模拟掉帧当作正常帧。
     private func finishAnimation(_ reader: PagedReaderViewController) {
-        for _ in 0..<10 { reader.advancePaperAnimation(elapsed: 0.1) }
+        for _ in 0..<60 { reader.advancePaperAnimation(elapsed: 1.0 / 60) }
     }
 
     /// - Parameter view: 纸张视图；返回真实 draw 的位图用于比较冻结快照。

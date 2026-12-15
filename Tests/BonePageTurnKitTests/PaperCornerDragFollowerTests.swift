@@ -214,7 +214,10 @@ final class PaperCornerDragFollowerTests: XCTestCase {
                     XCTAssertEqual(lastX, expectedX, accuracy: 1e-6, sample)
                     let peakSpeed = peakStep / (size.width * step)
                     XCTAssertLessThanOrEqual(peakSpeed, 12 + 1e-6, sample)
-                    if inset == 0 { XCTAssertEqual(peakSpeed, 12, accuracy: 1e-6, sample) }
+                    if inset == 0 {
+                        // 屏外抓取点仍要快速展开，但不得为了跑满 12 倍而突破可见纸边上限。
+                        XCTAssertGreaterThan(peakSpeed, 6, sample)
+                    }
                     let firstVisible = try XCTUnwrap(timeToTenPercent, sample)
                     let mostlyUnfolded = try XCTUnwrap(timeToNinetyPercent, sample)
                     XCTAssertLessThan(firstVisible, 0.15, sample)
@@ -258,7 +261,10 @@ final class PaperCornerDragFollowerTests: XCTestCase {
 
         let shown = try XCTUnwrap(delayed.current)
         XCTAssertEqual(shown, regular.current)
-        XCTAssertEqual(shown.gripPosition.x - start.gripPosition.x, 0.2 * size.width, accuracy: 1e-6)
+        let firstArea = try XCTUnwrap(PaperCornerCurlGeometry.visiblePaperFraction(for: shown, stripCount: 32))
+        XCTAssertLessThanOrEqual(firstArea, 4.0 / 60 + 1e-6)
+        XCTAssertGreaterThan(firstArea, 0.06)
+        XCTAssertLessThanOrEqual(shown.gripPosition.x - start.gripPosition.x, 0.2 * size.width + 1e-6)
         XCTAssertFalse(delayed.isSettled)
     }
 
@@ -293,8 +299,9 @@ final class PaperCornerDragFollowerTests: XCTestCase {
                         var baseline = follower
                         follower.update(target, followsTouch: true)
                         baseline.update(baselineTarget, followsTouch: true)
-                        follower.advance(elapsed: 1.0 / 120)
-                        baseline.advance(elapsed: 1.0 / 120)
+                        // 对比限速前的起手响应；最终输出另由 CurlScreenSpeedTests 实测网格。
+                        follower.advanceCurve(elapsed: 1.0 / 120)
+                        baseline.advanceCurve(elapsed: 1.0 / 120)
                         let first = try XCTUnwrap(follower.current)
                         let previous = try XCTUnwrap(baseline.current)
                         let swing = across(first.gripPosition) - across(start.gripPosition)
@@ -406,8 +413,9 @@ final class PaperCornerDragFollowerTests: XCTestCase {
         softened.update(try target(for: response), followsTouch: true)
         var sampledMidFold = false
         for _ in 0..<120 {
-            original.advance(elapsed: 1.0 / 120)
-            softened.advance(elapsed: 1.0 / 120)
+            // 两种倾角的投影距离不同，在等行程的候选曲线上比较 85% 斜度响应。
+            original.advanceCurve(elapsed: 1.0 / 120)
+            softened.advanceCurve(elapsed: 1.0 / 120)
             let originalPose = try XCTUnwrap(original.current)
             let softenedPose = try XCTUnwrap(softened.current)
             XCTAssertEqual(originalPose.gripPosition.x, softenedPose.gripPosition.x, accuracy: 1e-6)

@@ -149,10 +149,10 @@ final class BackwardCornerPresentationTests: XCTestCase {
                     }
                     let written = try PaperTransitionView(currentView: whitePage(marked: false), targetView: whitePage(marked: true),
                         effect: .curl, direction: .previous, spine: sign > 0 ? .minimum : .maximum,
-                        options: .standard, axis: axis, cornerDriven: true)
+                        options: .init(showsCurlBacksideText: true), axis: axis, cornerDriven: true)
                     let empty = try PaperTransitionView(currentView: whitePage(marked: false), targetView: whitePage(marked: false),
                         effect: .curl, direction: .previous, spine: sign > 0 ? .minimum : .maximum,
-                        options: .standard, axis: axis, cornerDriven: true)
+                        options: .init(showsCurlBacksideText: true), axis: axis, cornerDriven: true)
                     defer { written.invalidateResources(); empty.invalidateResources() }
                     let edge = axis == .horizontal ? inputSeed.gripOrigin.x : inputSeed.gripOrigin.y
                     let samples: [(CGFloat, CGFloat)] = fraction == 0.5

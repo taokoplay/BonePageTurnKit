@@ -39,6 +39,11 @@ final class PaperTransitionView: UIView {
     var isCornerDriven: Bool { cornerDriven }
     private var metalRenderer: PaperCornerMetalRenderer?
     private var metalView: PaperCornerMetalView?
+    private weak var spreadContainer: UIView?
+    private weak var raisedCurlContainer: UIView?
+    private var pickupAtMaximum = false
+    private var onFirstCornerFrame: (() -> Void)?
+    private var onCornerDragReachedTarget: (() -> Void)?
     private var cornerTextureUpload: DispatchWorkItem?
     var isPreparingCornerTextures: Bool { cornerTextureUpload != nil }
     /// 整页 GPU 效果（火焰烧穿／电视故障／折纸／碎片／水墨／破冰／浪潮）共用的渲染器与图层。
@@ -59,7 +64,34 @@ final class PaperTransitionView: UIView {
     }
     var bookEdgeLimit: PaperBookTurnGeometry.EdgeLimit? { effectMetalRenderer?.bookEdgeLimit }
     var hasBookSheet: Bool { effect == .bookTurn && usesMetalPageRendering }
-    var bookUnderPage: CGImage? { lastBookSubmission == nil ? currentImage : targetImage }
+    var usesSharedBackdrop: Bool { hasBookSheet || spreadContainer != nil }
+    var bookUnderPage: CGImage? {
+        let submitted = hasBookSheet ? lastBookSubmission != nil : submittedCornerDrag != nil
+        return submitted ? targetImage : currentImage
+    }
+
+    func prepareSpreadCurl(in container: UIView, pickupAtMaximum: Bool) {
+        guard effect == .curl, spine == .center, metalRenderer != nil else { return }
+        spreadContainer = container
+        self.pickupAtMaximum = pickupAtMaximum
+        isOpaque = false
+        backgroundColor = nil
+    }
+
+    /// 仅重叠的新纸需要全幅卷面。单页仍沿用真实正文，双页仍沿用共享底图。
+    func raiseCurlAboveRetainedSheets(in container: UIView) {
+        guard effect == .curl, metalRenderer != nil else { return }
+        raisedCurlContainer = container
+    }
+
+    private func didSubmitCorner() {
+        let first = onFirstCornerFrame
+        onFirstCornerFrame = nil
+        first?()
+        guard metalView?.framesExhausted == true, let release = onCornerDragReachedTarget else { return }
+        onCornerDragReachedTarget = nil
+        release()
+    }
 
     /// 一张纸仍然只用一个时钟。只有和前一张重叠的双页需要分开叠放。
     func installBookLanding(in container: UIView, pickupOnRight: Bool) {
@@ -69,12 +101,17 @@ final class PaperTransitionView: UIView {
 
     /// 首张纸叶呈现时，同事务替换书页的静态底图。
     func onFirstBookFrame(_ updateBackdrop: @escaping () -> Void) {
-        effectMetalView?.onFirstBookFrame = updateBackdrop
+        if spreadContainer != nil { onFirstCornerFrame = updateBackdrop }
+        else { effectMetalView?.onFirstBookFrame = updateBackdrop }
     }
 
     /// 回放早已松手的排队手势时，先让纸叶到达保存的触点。
-    func waitForBookDragTarget(_ release: @escaping () -> Void) -> Bool {
-        hasLiveNativePagePresentation && effectMetalView?.waitForBookDragTarget(release) == true
+    func waitForPaperDragTarget(_ release: @escaping () -> Void) -> Bool {
+        if effect == .curl, hasLiveNativeCornerPresentation, metalView?.framesExhausted == false {
+            onCornerDragReachedTarget = release
+            return true
+        }
+        return hasLiveNativePagePresentation && effectMetalView?.waitForBookDragTarget(release) == true
     }
     var paperReleaseSubmissionCount: Int { effect == .bookTurn ? pageMetalSubmittedFrameCount : nativeCornerSubmittedFrameCount }
     /// 整页 GPU 图层的逐帧呈现时间（诊断开启时采集）。
@@ -101,6 +138,7 @@ final class PaperTransitionView: UIView {
     }
     var nativeFinalFrameReady: Bool {
         nativeFramesExhausted && (effect != .bookTurn || effectMetalView?.hasPresentedBookEndpoint != false)
+            && metalView?.spreadEndpointReady != false
     }
     var hasCornerFrameInFlight: Bool { metalView?.hasFrameInFlight == true }
     private(set) var softwareCornerDrawCount = 0
@@ -320,11 +358,16 @@ final class PaperTransitionView: UIView {
             if let metalView { display = metalView }
             else {
                 display = PaperCornerMetalView(renderer: renderer, frame: bounds, waitsForTextures: isPreparingCornerTextures,
-                                               synchronizesPresentation: usesLiveCornerBackdrop)
+                                               synchronizesPresentation: usesLiveCornerBackdrop || spreadContainer != nil)
                 display.autoresizingMask = [.flexibleWidth, .flexibleHeight]
                 if effect == .curl, spine != .center { display.isOpaque = false }
                 if drawsMovingSheetOnly { display.setGhostUnderPage(true) }
                 addSubview(display); metalView = display
+                if let container = raisedCurlContainer ?? spreadContainer {
+                    display.installSpreadLanding(in: container, pickupAtMaximum: pickupAtMaximum, axis: axis,
+                                                 raisesCurl: raisedCurlContainer != nil)
+                }
+                if effect == .curl { display.onCornerSubmission = { [weak self] in self?.didSubmitCorner() } }
             }
             display.update(cornerDrag, followsTouch: followsTouch)
         } else { setNeedsDisplay() }
@@ -339,6 +382,10 @@ final class PaperTransitionView: UIView {
     /// 幂等释放原图、正反面条带及已显示的图层位图，不持有或修改宿主页面。
     /// - Returns: 无返回值。
     func invalidateResources() {
+        onFirstCornerFrame = nil
+        onCornerDragReachedTarget = nil
+        spreadContainer = nil
+        raisedCurlContainer = nil
         cornerTextureUpload?.cancel(); cornerTextureUpload = nil
         sheetBackdrop?.removeFromSuperlayer(); sheetBackdrop = nil
         if let metalView {
@@ -406,7 +453,7 @@ final class PaperTransitionView: UIView {
         context.translateBy(x: bounds.minX, y: bounds.minY)
         context.clip(to: page)
         context.interpolationQuality = .high
-        if usesLiveCornerBackdrop { return }
+        if usesLiveCornerBackdrop || spreadContainer != nil { return }
         if metalView != nil {
             // Metal 子层负责动态纸面；父层仅保留一次静态底图，避免同时运行 CPU 逐帧绘制。
             // 幽灵层不画底图：露出的底页由下方新一笔纸面补齐，本层只保留翻动纸面。

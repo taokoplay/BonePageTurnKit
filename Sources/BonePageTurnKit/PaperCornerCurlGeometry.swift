@@ -32,6 +32,41 @@ struct PaperCornerDrag: Equatable {
 
     /// 起手角只用于内置单页手势的首段卷起。实际触点继续决定最后的跟手姿态。
     private(set) var pickupCrossSlope: CGFloat?
+    /// 滑线改变方向时只调整材料抓取高度，不改真实按下点和行程。
+    var panAnchor: CGFloat?
+
+    mutating func alignPan(to point: CGPoint, slope: CGFloat, direction: PageTurnDirection) {
+        let horizontal = axis == .horizontal
+        let primary = horizontal ? point.x : point.y
+        let cross = horizontal ? point.y : point.x
+        let start = horizontal ? origin.x : origin.y
+        let breadth = horizontal ? canvasSize.height : canvasSize.width
+        let fromMaximum = (direction == .next) == (inwardSign < 0)
+        let materialEdge = fromMaximum ? (horizontal ? canvasSize.width : canvasSize.height) : 0
+        let pull = min(2 * length, abs(primary - materialEdge))
+        let lever = min(abs(primary - start), pull, 2 * length - pull)
+        let desired = min(cross, max(cross - breadth, slope * lever))
+        // 固定书脊和卷曲半径优先，若极限位置不可达，收小角度而非移开指尖。
+        let reach = pull * (2 * length - pull)
+        func fits(_ offset: CGFloat) -> Bool {
+            let d = hypot(pull, offset)
+            let r = PaperCornerCurlGeometry.preferredRadius(length: length, pull: pull, distance: d)
+            let anchorDistance = offset > 0 ? cross - offset : breadth - cross + offset
+            return abs(offset) * (abs(offset) + 2 * anchorDistance) + .pi * r * d <= reach
+        }
+        var offset = desired
+        if !fits(desired) {
+            var low: CGFloat = 0, high: CGFloat = 1
+            for _ in 0..<14 {
+                let mid = (low + high) / 2
+                if fits(desired * mid) { low = mid } else { high = mid }
+            }
+            offset *= low
+        }
+        panAnchor = min(breadth, max(0, cross - offset))
+        prefersFlatTurn = slope == 0
+        if prefersFlatTurn { pickupCrossSlope = nil }
+    }
 
     /// 小幅手抖维持平翻。明确的起手方向或后续横跨位移开始二维跟手。
     mutating func trackPanAngle(to point: CGPoint, pickupCrossSlope: CGFloat? = nil) {
@@ -78,7 +113,8 @@ struct PaperCornerDrag: Equatable {
     var gripOrigin: CGPoint {
         if effect == .arch { return origin }
         guard !locksCorner else { return corner }
-        return axis == .horizontal ? CGPoint(x: corner.x, y: origin.y) : CGPoint(x: origin.x, y: corner.y)
+        return axis == .horizontal ? CGPoint(x: corner.x, y: panAnchor ?? origin.y)
+            : CGPoint(x: panAnchor ?? origin.x, y: corner.y)
     }
     var gripPosition: CGPoint { CGPoint(x: gripOrigin.x + translation.x, y: gripOrigin.y + translation.y) }
 
@@ -127,7 +163,7 @@ struct PaperCornerDrag: Equatable {
         if effect == .arch { return movedArch(to: point, direction: direction) }
         // 已选择平翻的手势只沿主轴推进，手指的轻微上下／左右抖动不再倾斜折痕。
         let point = prefersFlatTurn ? (axis == .horizontal
-            ? CGPoint(x: point.x, y: origin.y) : CGPoint(x: origin.x, y: point.y)) : point
+            ? CGPoint(x: point.x, y: gripOrigin.y) : CGPoint(x: gripOrigin.x, y: point.y)) : point
         if direction == .previous {
             // 回翻只由正在展开的材料限位，不能先被交互侧的另一组书脊距离截掉触点。
             let reflected = axis == .horizontal
@@ -138,6 +174,7 @@ struct PaperCornerDrag: Equatable {
             material.prefersFlatTurn = prefersFlatTurn
             material.preservesGrabHeight = preservesGrabHeight
             material.pickupCrossSlope = pickupCrossSlope
+            material.panAnchor = panAnchor
             guard let folded = material.moved(to: point) else { return nil }
             return folded.interactivePresentation(direction: .previous, size: canvasSize, spread: page.size != canvasSize)
         }
@@ -159,7 +196,7 @@ struct PaperCornerDrag: Equatable {
             if atCorner {
                 next.translation.y = next.corner.y == page.minY ? min(crossLimit, max(0, dy)) : max(-crossLimit, min(0, dy))
             } else {
-                next.translation.y = Self.boundedMiddleCross(dy, origin: origin.y - page.minY, extent: page.height,
+                next.translation.y = Self.boundedMiddleCross(dy, origin: gripOrigin.y - page.minY, extent: page.height,
                     reach: max(0, length * length - fromHinge * fromHinge))
             }
         } else {
@@ -171,7 +208,7 @@ struct PaperCornerDrag: Equatable {
             if atCorner {
                 next.translation.x = next.corner.x == page.minX ? min(crossLimit, max(0, dx)) : max(-crossLimit, min(0, dx))
             } else {
-                next.translation.x = Self.boundedMiddleCross(dx, origin: origin.x - page.minX, extent: page.width,
+                next.translation.x = Self.boundedMiddleCross(dx, origin: gripOrigin.x - page.minX, extent: page.width,
                     reach: max(0, length * length - fromHinge * fromHinge))
             }
         }
@@ -285,6 +322,7 @@ struct PaperCornerDrag: Equatable {
         folding.prefersFlatTurn = prefersFlatTurn
         folding.preservesGrabHeight = preservesGrabHeight
         folding.pickupCrossSlope = pickupCrossSlope
+        folding.panAnchor = panAnchor
         guard hasContact else { return folding.released(completed: true, fraction: 1) }
         return folding.moved(to: gripPosition)
     }
@@ -302,6 +340,7 @@ struct PaperCornerDrag: Equatable {
         seed.prefersFlatTurn = prefersFlatTurn
         seed.preservesGrabHeight = preservesGrabHeight
         seed.pickupCrossSlope = pickupCrossSlope
+        seed.panAnchor = panAnchor
         guard var input = seed.moved(to: gripPosition) else { return nil }
         input.translation = CGPoint(x: gripPosition.x - input.gripOrigin.x, y: gripPosition.y - input.gripOrigin.y)
         return input

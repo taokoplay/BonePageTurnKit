@@ -32,7 +32,7 @@ final class PaperSmoothnessRegressionTests: XCTestCase {
     }
 
     private func settle(_ reader: PagedReaderViewController) {
-        for _ in 0..<10 where reader.isTransitioning { reader.advancePaperAnimation(elapsed: 0.1) }
+        for _ in 0..<60 where reader.isTransitioning { reader.advancePaperAnimation(elapsed: 1.0 / 60) }
         XCTAssertFalse(reader.isTransitioning)
     }
 
