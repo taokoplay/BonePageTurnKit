@@ -19,6 +19,25 @@ final class ReaderDemoUITests: XCTestCase {
         expectGroup(2, in: app)
     }
 
+    func testTmpArchMidCapture() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--paper-arch", "--reset-demo-settings"]
+        app.launch()
+        sleep(3)
+        let window = app.windows.firstMatch
+        // 纵向翻页：从下往上拖到不同高度并按住
+        func hold(from: CGFloat, to: CGFloat, seconds: TimeInterval) {
+            let start = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: from))
+            let end = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: to))
+            start.press(forDuration: 0.1, thenDragTo: end, withVelocity: 240, thenHoldForDuration: seconds)
+            sleep(2)
+        }
+        hold(from: 0.82, to: 0.78, seconds: 3)  // 压拱
+        hold(from: 0.82, to: 0.62, seconds: 3)  // 抬离
+        hold(from: 0.82, to: 0.45, seconds: 3)  // 中间角度
+        hold(from: 0.82, to: 0.28, seconds: 3)  // 倒下
+    }
+
     private func launch(_ arguments: [String]) -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()

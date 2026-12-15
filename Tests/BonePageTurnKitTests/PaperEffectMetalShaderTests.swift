@@ -3,14 +3,14 @@ import XCTest
 import Metal
 @testable import BonePageTurnKit
 
-/// 编译共享效果着色库：保证七个片段函数与通用顶点函数能通过 MSL 编译并
+/// 编译共享效果着色库，保证各片段函数与通用顶点函数能通过 MSL 编译并
 /// 正确链接为渲染管线。着色库随渲染层一起仅在 UIKit 平台参与编译，
 /// 测试在 iOS 模拟器／真机上运行即可覆盖。
 @MainActor
 final class PaperEffectMetalShaderTests: XCTestCase {
     /// 各整页 GPU 效果对应的片段函数名；与 PageTurnEffect.metalFragmentName 一致。
     static let fragmentNames = ["burnFragment", "glitchFragment", "foldFragment", "shatterFragment",
-                                "inkwashFragment", "icecrackFragment", "waveFragment"]
+                                "inkwashFragment", "icecrackFragment", "waveFragment", "duoGlassFragment"]
 
     func testSharedShaderLibraryCompilesAllEffectFragments() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("无 Metal 设备") }

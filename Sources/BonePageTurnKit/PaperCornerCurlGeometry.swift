@@ -29,6 +29,8 @@ struct PaperCornerDrag: Equatable {
     }
     /// 曾按整边抓取的手势转向后仍保留原抓取高度，避免突然重新锚定到纸角。
     private var preservesGrabHeight = false
+    /// arch 切入圆柱卷曲后仍以原始按下材料点作为指腹基准。
+    private var anchorsGripToOrigin = false
 
     /// 起手角只用于内置单页手势的首段卷起。实际触点继续决定最后的跟手姿态。
     private(set) var pickupCrossSlope: CGFloat?
@@ -111,12 +113,18 @@ struct PaperCornerDrag: Equatable {
 
     /// 材料上的抓取基准；中段保留实际抓取高度，角落仍锚定原始纸角。
     var gripOrigin: CGPoint {
-        if effect == .arch { return origin }
+        if effect == .arch || anchorsGripToOrigin { return origin }
         guard !locksCorner else { return corner }
         return axis == .horizontal ? CGPoint(x: corner.x, y: panAnchor ?? origin.y)
             : CGPoint(x: panAnchor ?? origin.x, y: corner.y)
     }
     var gripPosition: CGPoint { CGPoint(x: gripOrigin.x + translation.x, y: gripOrigin.y + translation.y) }
+
+    /// arch 切入 curl 时保留原始材料抓取点，并禁用纸角重新锁定。
+    mutating func anchorCurlGripToOrigin() {
+        anchorsGripToOrigin = true
+        preservesGrabHeight = true
+    }
 
     /// 自由纸角的实际投影；中段抓取时与抓取基准分开，供轮廓投影使用。
     var tip: CGPoint {
@@ -173,6 +181,7 @@ struct PaperCornerDrag: Equatable {
                 inwardSign: -inwardSign, origin: reflected) else { return nil }
             material.prefersFlatTurn = prefersFlatTurn
             material.preservesGrabHeight = preservesGrabHeight
+            material.anchorsGripToOrigin = anchorsGripToOrigin
             material.pickupCrossSlope = pickupCrossSlope
             material.panAnchor = panAnchor
             guard let folded = material.moved(to: point) else { return nil }
@@ -228,50 +237,36 @@ struct PaperCornerDrag: Equatable {
         guard delta.x.isFinite, delta.y.isFinite else { return nil }
         let extent = axis == .horizontal ? canvasSize.width : canvasSize.height
         let breadth = axis == .horizontal ? canvasSize.height : canvasSize.width
-        var primary = min(extent, max(0, (axis == .horizontal ? delta.x : delta.y) * inwardSign))
-        var cross = min(breadth, max(-breadth, axis == .horizontal ? delta.y : delta.x))
+        let rawPrimary = min(extent, max(0, (axis == .horizontal ? delta.x : delta.y) * inwardSign))
+        let rawCross = axis == .horizontal ? delta.y : delta.x
         let hinge = axis == .horizontal
-            ? (inwardSign < 0 ? page.minX : page.maxX) : (inwardSign < 0 ? page.minY : page.maxY)
+            ? (inwardSign < 0 ? page.minX : page.maxX)
+            : (inwardSign < 0 ? page.minY : page.maxY)
         let contact = ((axis == .horizontal ? origin.x : origin.y) - hinge) * -inwardSign
-        // 同一条书脊材料始终固定；可达范围由原抓取纸段长度决定，不能靠整页平移腾出距离。
-        if direction == .previous, archContactStrength == 1 {
-            let bookHinge: CGFloat
-            if page.size != canvasSize { bookHinge = hinge }
-            else if axis == .horizontal { bookHinge = inwardSign > 0 ? page.minX : page.maxX }
-            else { bookHinge = inwardSign > 0 ? page.minY : page.maxY }
-            let originDistance = ((axis == .horizontal ? origin.x : origin.y) - bookHinge) * inwardSign
-            primary = min(primary, max(0, length - originDistance))
-            let x = originDistance + primary
-            let load = sin(.pi * (length - x) / (2 * length))
-            let available = length - min(2, length * 0.01) * load * load
-            let capacity = max(0, (available - x) * (available + x))
-            let crossOrigin = axis == .horizontal ? origin.y : origin.x
-            let h = cross >= 0 ? crossOrigin : breadth - crossOrigin
-            let denominator = sqrt(h * h + capacity) + h
-            let reach = denominator > 0 ? capacity / denominator : 0
-            cross = min(reach, max(-reach, cross))
-        } else if archContactStrength == 1, contact > 1e-7, contact <= length {
-            primary = min(primary, 2 * contact)
-            let remaining = contact - primary
-            // 极限斜推仍需保留少量弯曲材料，避免整段纸纤维与书脊平行而把纸面压成一条线。
-            // 余量在起步和最远反折端连续归零，不为普通方向跟随额外设置死区。
-            let load = sin(.pi * primary / (2 * contact))
-            let slack = min(2, contact * 0.01) * load * load
-            let available = max(0, contact - slack)
-            let capacity = max(0, (available - remaining) * (available + remaining))
-            let crossOrigin = axis == .horizontal ? origin.y : origin.x
-            let fixedEndDistance = cross >= 0 ? crossOrigin : breadth - crossOrigin
-            // 两个装订端点都固定：q² + 2hq <= a² - x²；稳定形式避免浅拖时相减失精。
-            let denominator = sqrt(fixedEndDistance * fixedEndDistance + capacity) + fixedEndDistance
-            let reach = denominator > 0 ? capacity / denominator : 0
-            cross = min(reach, max(-reach, cross))
+        let primary: CGFloat
+        let arcLength: CGFloat
+        if direction == .previous {
+            let bookHinge = axis == .horizontal ? (inwardSign > 0 ? page.minX : page.maxX)
+                : (inwardSign > 0 ? page.minY : page.maxY)
+            let originDistance = min(length, max(0, ((axis == .horizontal ? origin.x : origin.y) - bookHinge) * inwardSign))
+            primary = min(rawPrimary, max(0, length - originDistance))
+            arcLength = length
+        } else {
+            guard contact > 1e-7, contact <= length else { return nil }
+            primary = min(rawPrimary, 2 * contact)
+            arcLength = contact
         }
+        // 书脊到触点的材料弧长固定；主轴弦长和横向弦长共同受同一个圆盘约束。
+        let chordAlong = arcLength - primary
+        let crossLimit = min(breadth, sqrt(max(0, arcLength * arcLength - chordAlong * chordAlong)))
+        let cross = min(crossLimit, max(-crossLimit, rawCross))
         var next = self
         next.hasContact = true
         next.archDirection = direction
         next.archRelease = nil
         next.translation = axis == .horizontal
-            ? CGPoint(x: inwardSign * primary, y: cross) : CGPoint(x: cross, y: inwardSign * primary)
+            ? CGPoint(x: inwardSign * primary, y: cross)
+            : CGPoint(x: cross, y: inwardSign * primary)
         return next
     }
 
@@ -321,6 +316,7 @@ struct PaperCornerDrag: Equatable {
             inwardSign: -inwardSign, origin: reflectedOrigin) else { return nil }
         folding.prefersFlatTurn = prefersFlatTurn
         folding.preservesGrabHeight = preservesGrabHeight
+        folding.anchorsGripToOrigin = anchorsGripToOrigin
         folding.pickupCrossSlope = pickupCrossSlope
         folding.panAnchor = panAnchor
         guard hasContact else { return folding.released(completed: true, fraction: 1) }
@@ -339,6 +335,7 @@ struct PaperCornerDrag: Equatable {
             inwardSign: -inwardSign, origin: reflectedOrigin) else { return nil }
         seed.prefersFlatTurn = prefersFlatTurn
         seed.preservesGrabHeight = preservesGrabHeight
+        seed.anchorsGripToOrigin = anchorsGripToOrigin
         seed.pickupCrossSlope = pickupCrossSlope
         seed.panAnchor = panAnchor
         guard var input = seed.moved(to: gripPosition) else { return nil }
@@ -531,6 +528,45 @@ enum PaperCornerCurlGeometry {
         let radius = min(length * 0.10, distance * 0.12) * fade
         // 靠近落页时最多使用九成书脊间距，避免可达横移提前被压成零。
         return min(radius, max(0, 2 * length - pull) * 0.9 / .pi)
+    }
+
+    /// - Parameters: drag: 当前抓取状态；stripCount: 圆柱精度。返回按深度由远到近排列的纸面，无位图分配。
+    static func curlDrag(for arch: PaperCornerDrag, direction: PageTurnDirection) -> PaperCornerDrag? {
+        let spread = arch.page.size != arch.canvasSize
+        guard var seed = PaperCornerDrag(size: arch.canvasSize, axis: arch.axis, spread: spread,
+                                         inwardSign: arch.inwardSign, origin: arch.origin, effect: .curl) else { return nil }
+        seed.anchorCurlGripToOrigin()
+        return seed.moved(to: arch.gripPosition, direction: direction)
+    }
+
+    /// 返回卷曲圆柱在一个材料顶点处的真实法向高度；边界平面高度为零，中间按圆弧连续变化。
+    static func surfaceHeight(for source: CGPoint, drag: PaperCornerDrag) -> CGFloat {
+        let distance = hypot(drag.translation.x, drag.translation.y)
+        guard distance.isFinite, distance > 1e-7, drag.length.isFinite, drag.length > 0 else { return 0 }
+        let normal = CGPoint(x: -drag.translation.x / distance, y: -drag.translation.y / distance)
+        let coordinate: (CGPoint) -> CGFloat = { normal.x * $0.x + normal.y * $0.y }
+        let gripValue = coordinate(drag.gripOrigin)
+        let tipValue = coordinate(drag.gripPosition)
+        let hinge: [CGPoint]
+        if drag.axis == .horizontal {
+            let x = drag.inwardSign < 0 ? drag.page.minX : drag.page.maxX
+            hinge = [CGPoint(x: x, y: drag.page.minY), CGPoint(x: x, y: drag.page.maxY)]
+        } else {
+            let y = drag.inwardSign < 0 ? drag.page.minY : drag.page.maxY
+            hinge = [CGPoint(x: drag.page.minX, y: y), CGPoint(x: drag.page.maxX, y: y)]
+        }
+        let hingeLimit = hinge.map(coordinate).max() ?? 0
+        let clearance = max(0, (gripValue + tipValue) / 2 - hingeLimit)
+        let pull = drag.progress * 2 * drag.length
+        let radius = min(preferredRadius(length: drag.length, pull: pull, distance: distance), clearance * 2 / .pi)
+        guard radius > 1e-8 else { return 0 }
+        let arcLength = CGFloat.pi * radius
+        let crease = (gripValue + tipValue - arcLength) / 2
+        let offset = coordinate(source) - crease
+        guard offset.isFinite else { return 0 }
+        if offset <= 0 { return 0 }
+        if offset >= arcLength { return 2 * radius }
+        return max(0, radius * (1 - cos(offset / radius)))
     }
 
     /// - Parameters: drag: 当前抓取状态；stripCount: 圆柱精度。返回按深度由远到近排列的纸面，无位图分配。

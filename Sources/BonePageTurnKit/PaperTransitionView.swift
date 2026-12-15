@@ -54,6 +54,20 @@ final class PaperTransitionView: UIView {
     var usesLiveCornerBackdrop: Bool { allowsLiveCornerBackdrop && effect == .curl && spine != .center && metalRenderer != nil }
     /// 当前效果是否由整页 GPU 图层渲染。
     var usesMetalPageRendering: Bool { effectMetalRenderer != nil }
+    /// 目标笔迹与已提交笔迹各自可读，用于检查追手误差与收尾衔接。
+    var inkTarget: InkWashFront? { effectMetalView?.inkTarget }
+    var submittedInkFront: InkWashFront? { effectMetalView?.submittedInkFront }
+
+    /// - Parameter front: 真实滑线和扩散目标，单轴输入为 nil。仅更新本笔目标，无返回值。
+    func setInkContact(_ front: InkWashFront?) {
+        effectMetalView?.inkContact = front
+    }
+
+    /// - Parameter live: 是否按真实提交帧交接。返回水墨的视觉进度与完整半径相对轴长的比例，其他效果不参与。
+    func beginInkRelease(live: Bool) -> (progress: CGFloat, fullTravel: CGFloat)? {
+        guard effect == .inkwash else { return nil }
+        return effectMetalView?.beginInkRelease(live: live)
+    }
     /// 原生收尾可以驱动整页 GPU 图层的条件：图层已挂窗。
     var hasLiveNativePagePresentation: Bool { effectMetalView?.window != nil }
     /// 整页 GPU 图层的已提交帧数。
@@ -111,15 +125,11 @@ final class PaperTransitionView: UIView {
             onCornerDragReachedTarget = release
             return true
         }
-        return hasLiveNativePagePresentation && effectMetalView?.waitForBookDragTarget(release) == true
+        return hasLiveNativePagePresentation && effectMetalView?.waitForDragTarget(release) == true
     }
-    var paperReleaseSubmissionCount: Int { effect == .bookTurn ? pageMetalSubmittedFrameCount : nativeCornerSubmittedFrameCount }
+    var paperReleaseSubmissionCount: Int { usesMetalPageRendering ? pageMetalSubmittedFrameCount : nativeCornerSubmittedFrameCount }
     /// 整页 GPU 图层的逐帧呈现时间（诊断开启时采集）。
     var pagePresentationTimes: [TimeInterval] { effectMetalView?.presentedTimes ?? [] }
-    /// 整页 GPU 图层的首末提交帧跨度（秒）；呈现时间戳不可靠时的 GPU 帧率兜底。
-    var pageMetalSubmissionSpan: TimeInterval? { effectMetalView?.submissionSpan }
-    /// 开关整页 GPU 图层的呈现指标采集。
-    func setPagePresentationMetricsEnabled(_ enabled: Bool) { effectMetalView?.collectsPresentationMetrics = enabled }
     var metalSubmittedFrameCount: Int { metalRenderer?.submittedFrameCount ?? 0 }
     var nativeCornerSubmittedFrameCount: Int { metalView?.submittedFrameCount ?? 0 }
     /// 最后成功提交到原生 GPU 的纸面；没有屏幕提交时为 nil，离屏验收仍使用逻辑触点。
@@ -133,11 +143,12 @@ final class PaperTransitionView: UIView {
     }
     /// 原生纸面是否已经不会再提交新帧。
     var nativeFramesExhausted: Bool {
+        if effect == .inkwash, hasLiveNativePagePresentation { return submittedInkFront == inkTarget }
         if effect == .bookTurn, hasLiveNativePagePresentation { return lastBookSubmission == progress }
         return metalView?.framesExhausted ?? true
     }
     var nativeFinalFrameReady: Bool {
-        nativeFramesExhausted && (effect != .bookTurn || effectMetalView?.hasPresentedBookEndpoint != false)
+        nativeFramesExhausted && effectMetalView?.hasPresentedBookEndpoint != false
             && metalView?.spreadEndpointReady != false
     }
     var hasCornerFrameInFlight: Bool { metalView?.hasFrameInFlight == true }
@@ -149,15 +160,22 @@ final class PaperTransitionView: UIView {
     /// 本次抓取的目标页位图；下一笔翻页可用作当前页缓存。
     var currentSnapshot: CGImage? { currentImage }
     var targetSnapshot: CGImage? { targetImage }
-    var targetTextureSnapshot: PaperCornerMetalRenderer.TextureSnapshot? { metalRenderer?.targetPageSnapshot }
-    var textureUploadCount: Int { metalRenderer?.textureUploadCount ?? 0 }
+    var targetTextureSnapshot: PaperCornerMetalRenderer.TextureSnapshot? {
+        metalRenderer?.targetPageSnapshot ?? effectMetalRenderer?.targetPageSnapshot
+    }
+    var textureUploadCount: Int { metalRenderer?.textureUploadCount ?? effectMetalRenderer?.textureUploadCount ?? 0 }
     var metalLastTiming: PaperCornerMetalRenderer.Timing? { metalRenderer?.lastTiming }
     var metalPresentationTimes: [TimeInterval] { metalRenderer?.presentedTimes ?? [] }
     var metalFrameCPUTimes: [TimeInterval] { metalRenderer?.frameCPUTimes ?? [] }
-    var metalDiagnosticSubmissionCount: Int { metalRenderer?.diagnosticSubmissionCount ?? 0 }
-    var metalPresentationCount: Int { metalRenderer?.presentedFrameCount ?? 0 }
+    var metalDiagnosticSubmissionCount: Int {
+        metalRenderer?.diagnosticSubmissionCount ?? effectMetalView?.diagnosticSubmissionCount ?? 0
+    }
+    var metalPresentationCount: Int { metalRenderer?.presentedFrameCount ?? effectMetalView?.presentedFrameCount ?? 0 }
     func collectMetalPresentationMetrics() { metalRenderer?.collectsPresentationMetrics = true }
-    func setMetalPresentationMetricsEnabled(_ enabled: Bool) { metalRenderer?.collectsPresentationMetrics = enabled }
+    func setMetalPresentationMetricsEnabled(_ enabled: Bool) {
+        metalRenderer?.collectsPresentationMetrics = enabled
+        effectMetalView?.collectsPresentationMetrics = enabled
+    }
     var nativeRequestedFramesPerSecond: Int? { metalView?.requestedFramesPerSecond }
     /// 原生收尾与 Metal 提交共享一个刷新时钟；返回 false 时调用方保留旧驱动。
     @discardableResult
@@ -300,12 +318,14 @@ final class PaperTransitionView: UIView {
         backgroundColor = Self.paperColor(for: currentView, backdrop: backdrop)
         overrideUserInterfaceStyle = currentView.traitCollection.userInterfaceStyle
         if effect.isWholePageMetalEffect {
-            // 无触点时沿用参考实现的默认原点（火焰起火点、水墨落墨点、破冰裂源）。
+            // 依赖触点的效果无输入时使用默认起火点或裂源；水墨的圆周接触点单独传入。
             let origin = effectOrigin ?? CGPoint(x: size.width * 0.79, y: size.height * 0.565)
             if PaperEffectMetalRenderer.isSupported,
                let renderer = try? PaperEffectMetalRenderer(current: current, target: target, size: size,
                    effect: effect, direction: direction, axis: axis, origin: origin, readingOrder: readingOrder,
-                   spread: spine == .center, rendersBookSheetOnly: effect == .bookTurn) {
+                   spread: spine == .center, rendersBookSheetOnly: effect == .bookTurn,
+                   cachedCurrentTexture: reused == nil ? nil : cachedCurrentTexture,
+                   cachedTargetTexture: didReuseTargetSnapshot ? cachedTargetTexture : nil) {
                 if effect == .bookTurn {
                     isOpaque = false
                     backgroundColor = nil
@@ -322,7 +342,7 @@ final class PaperTransitionView: UIView {
                 axis: axis, spread: spine == .center, strips: options.stripCount, paperColor: cornerPaperColor,
                 direction: direction, cachedCurrentTexture: reused == nil ? nil : cachedCurrentTexture,
                 cachedTargetTexture: didReuseTargetSnapshot ? cachedTargetTexture : nil,
-                readingOrder: readingOrder, effect: effect, backsideTextOpacity: effect == .arch ? 0.52 : Float(curlBacksideTextOpacity),
+                readingOrder: readingOrder, effect: effect, backsideTextOpacity: Float(curlBacksideTextOpacity),
                 defersTextureUpload: defersCornerTextureUpload)
             if usesLiveCornerBackdrop { backgroundColor = nil }
         }
@@ -349,7 +369,7 @@ final class PaperTransitionView: UIView {
         self.progress = min(1, max(0, progress))
         self.cornerDrag = cornerDrag
         if effect.isWholePageMetalEffect {
-            // 水墨／破冰的原点跟随手指；火焰等固定原点效果每次收到同一原点。
+            // 破冰等更新原点，水墨的整笔轨迹由 setInkContact 单独传入。
             effectMetalView?.setProgress(self.progress, origin: pageOrigin, followsTouch: followsTouch)
             return
         }
@@ -564,14 +584,44 @@ private extension PaperTransitionView {
                     : CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: page.height))
                 Self.drawImage(under, in: page, context: context); context.restoreGState()
             } else if patch.back {
+                // 纸背是不透明实心纸面；不能把正面正文以半透明方式透印到背面。
                 context.setFillColor(cornerPaperColor.cgColor); context.fill(page)
-                context.saveGState(); context.setAlpha(0.52)
-                Self.drawImage(front, in: page, context: context); context.restoreGState()
             } else { Self.drawImage(front, in: page, context: context) }
-            let shades = zip(patch.source, mesh.shades[patchIndex]).map { PaperCornerShadowVertex(point: $0.0, opacity: $0.1) }
-            drawCornerContactShadow([], drag: drag, context: context, vertices: shades)
+            // 与 Metal 的逐顶点明暗插值一致：拱面背光侧变暗，读出纸张的立体朝向。
+            if mesh.shades.indices.contains(patchIndex) {
+                Self.fillLinearShade(points: patch.source, values: mesh.shades[patchIndex], context: context)
+            }
             context.restoreGState()
         }
+    }
+
+    /// 在当前裁剪区内按三角形顶点值线性插值黑色透明度，与 GPU 的逐顶点插值等价。
+    /// - Parameters: points: 三角形顶点（当前坐标系）；values: 各顶点压暗量；context: 已裁剪的上下文。
+    static func fillLinearShade(points: [CGPoint], values: [CGFloat], context: CGContext) {
+        guard points.count >= 3, values.count >= 3, (values.max() ?? 0) > 0 else { return }
+        let a = points[0], b = points[1], c = points[2]
+        let ux = b.x - a.x, uy = b.y - a.y, vx = c.x - a.x, vy = c.y - a.y
+        let determinant = ux * vy - vx * uy
+        let da = values[1] - values[0], db = values[2] - values[0]
+        guard abs(determinant) > 1e-8 else { return }
+        let gx = (da * vy - db * uy) / determinant, gy = (ux * db - vx * da) / determinant
+        let magnitude = hypot(gx, gy)
+        guard magnitude > 1e-9 else {
+            context.setFillColor(UIColor.black.withAlphaComponent(values[0]).cgColor)
+            context.fill(context.boundingBoxOfClipPath)
+            return
+        }
+        let normal = CGPoint(x: gx / magnitude, y: gy / magnitude)
+        let positions = [a, b, c].map { normal.x * $0.x + normal.y * $0.y }
+        guard let lower = positions.min(), let upper = positions.max(), upper > lower else { return }
+        let constant = values[0] - gx * a.x - gy * a.y
+        let colors = [UIColor.black.withAlphaComponent(min(1, max(0, magnitude * lower + constant))).cgColor,
+                      UIColor.black.withAlphaComponent(min(1, max(0, magnitude * upper + constant))).cgColor] as CFArray
+        guard let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 1]) else { return }
+        context.drawLinearGradient(gradient,
+            start: CGPoint(x: normal.x * lower, y: normal.y * lower),
+            end: CGPoint(x: normal.x * upper, y: normal.y * upper),
+            options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
     }
 
     /// 二维折痕只投影原图，不在拖动中重拍页面或裁切新位图。
@@ -632,6 +682,47 @@ private extension PaperTransitionView {
         }
     }
 
+    private func drawCurlMaterial(_ drag: PaperCornerDrag, current: CGImage, target: CGImage,
+                                  page: CGRect, context: CGContext) {
+        let front = direction == .next ? current : target
+        let under = direction == .next ? target : current
+        if drag.translation == .zero { Self.drawImage(front, in: page, context: context); return }
+        let crossOffset = axis == .horizontal ? drag.translation.y : drag.translation.x
+        if drag.progress == 1, crossOffset == 0 { Self.drawImage(under, in: page, context: context); return }
+        let patches = PaperCornerCurlGeometry.patches(for: drag, stripCount: requestedStripCount)
+        if spine == .center {
+            Self.drawImage(front, in: page, context: context)
+            context.saveGState(); context.clip(to: drag.page)
+            Self.drawImage(under, in: page, context: context); context.restoreGState()
+        } else { Self.drawImage(under, in: page, context: context) }
+        var shadowPlaced = false
+        for patch in patches {
+            if patch.back, !shadowPlaced {
+                drawCornerContactShadow(patches, drag: drag, context: context)
+                shadowPlaced = true
+            }
+            context.saveGState(); context.setShouldAntialias(false)
+            context.concatenate(patch.transform)
+            context.addPath(Self.polygonPath(patch.source)); context.clip()
+            if patch.back, spine == .center {
+                context.saveGState()
+                context.concatenate(axis == .horizontal
+                    ? CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: page.width, ty: 0)
+                    : CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: page.height))
+                Self.drawImage(under, in: page, context: context); context.restoreGState()
+            } else if patch.back {
+                // 纸背是不透明实心纸面；不能再把正面正文以 52% 透印到背面。
+                context.setFillColor(cornerPaperColor.cgColor); context.fill(page)
+            } else { Self.drawImage(front, in: page, context: context) }
+            if patch.shade > 0 {
+                context.setFillColor(UIColor.black.withAlphaComponent(patch.shade).cgColor); context.fill(page)
+            }
+            context.restoreGState()
+        }
+    }
+
+    /// - Parameters: patches: 当前有序纸面；drag: 抓取状态；context: 软件参考上下文。
+    /// - Returns: 无返回值；仅在正面画好后、纸背开始前绘制一次接触阴影。
     func drawCornerContactShadow(_ patches: [PaperCornerPatch], drag: PaperCornerDrag, context: CGContext,
                                  vertices: [PaperCornerShadowVertex]? = nil) {
         let mesh = vertices ?? PaperCornerShadowGeometry.vertices(for: drag, patches: patches)

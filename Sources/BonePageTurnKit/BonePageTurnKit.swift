@@ -5,6 +5,8 @@ public enum PageTurnEffect: Sendable, Equatable {
     case none, slide, cover, curl, arch
     /// 整页 GPU 效果：距离场／网格动画由 Metal 片段着色器完成，共用统一渲染器。
     case burn, glitch, fold, shatter, inkwash, icecrack, wave
+    /// 单轴磨砂玻璃折页。当前页朝读者绕书脊抬起，露出下一页，回翻沿原路铺回。
+    case duo
     /// 横向立体纸页。按单页或中央双页布局绕书脊翻动有正反面的纸张。
     case bookTurn
 }
@@ -94,6 +96,8 @@ public struct PageTurnConfiguration: Sendable, Equatable {
         .paged(effect: .icecrack, axis: .vertical),
         .paged(effect: .wave, axis: .horizontal),
         .paged(effect: .wave, axis: .vertical),
+        .paged(effect: .duo, axis: .horizontal),
+        .paged(effect: .duo, axis: .vertical),
         .paged(effect: .bookTurn, axis: .horizontal),
         .continuous(axis: .vertical)
     ]

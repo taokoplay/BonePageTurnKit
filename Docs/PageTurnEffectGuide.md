@@ -173,6 +173,6 @@ xcodebuild -project Examples/ReaderDemo.xcodeproj -scheme ReaderDemo -configurat
   CODE_SIGNING_ALLOWED=NO test
 ```
 
-**交付记录**：写明构建、系统、机型、画布单位、触摸轨迹、峰值位移、贴合误差、最终页序、测试通过／失败／跳过数和未测项。用 [诊断](AnimationDiagnostics.md) 分开记录输入、准备、首提交、首呈现、翻定、提交和落定；性能对比区分冷启动、预取命中和未命中，给出样本数及 P50／P95。不能把整段播放时长算作 GPU 等待，也不能把申请 120 Hz、离屏测试、录屏帧数或安装成功当作真机呈现帧率。详见 [高刷新率](HighRefresh.md)。
+**交付记录**：写明构建、系统、机型、画布单位、触摸轨迹、峰值位移、贴合误差、最终页序、测试通过／失败／跳过数和未测项。用 [诊断](AnimationDiagnostics.md) 分开记录输入、准备、首提交、首呈现、翻定、提交和落定；性能对比区分冷启动、预取命中和未命中，给出样本数及 P50／P95。不能把整段播放时长算作 GPU 等待，也不能把申请 120 Hz、离屏测试、录屏帧数或安装成功当作真机呈现帧率。详见 [高刷新率](HighRefresh.md) 和 [延迟分段](TurnLatency.md)。
 
 合入前更新效果专题、[配置模型](ConfigurationModel.md)、[Demo 说明](FullScreenDemo.md) 和 [README](../README.md)。标出本次与基准的差异、真机验证范围以及仍待验证的边界。

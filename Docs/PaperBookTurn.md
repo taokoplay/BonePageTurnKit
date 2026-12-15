@@ -36,7 +36,7 @@ Reader Demo 已开启 `handsOverActiveTransitionOnNewIntent`。宿主可用同�
 
 ## 参考画面与源码
 
-原片为 JW VISUAL LAB 发布的《答应大家的，它来了｜会呼吸的物理翻页书》。公开播放文件为 1280×720、30 fps、39.033 秒，逐帧解码得到 1171 帧。[笔记](https://www.xiaohongshu.com/explore/6ad5c5a80000000027022368)
+原片为 JW VISUAL LAB 发布的《答应大家的，它来了｜会呼吸的物理翻页书》。公开播放文件为 1280×720、30 fps、39.033 秒，逐帧解码得到 1171 帧。[笔记](https://www.xiaohongshu.com/explore/6ad5c5a80000000027022368) · [本地视频](../Reference/PaperFlipbook/paper-flipbook-reference.mp4) · [标注时间戳的关键帧](../Reference/PaperFlipbook/reference-frames.jpg)
 
 | 视频时间 | 画面观察 |
 | --- | --- |

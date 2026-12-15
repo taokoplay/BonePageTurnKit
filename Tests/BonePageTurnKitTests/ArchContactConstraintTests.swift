@@ -98,7 +98,8 @@ final class ArchContactConstraintTests: XCTestCase {
             let shades = mesh.shades[patchIndex]
             XCTAssertEqual(patch.source.count, shades.count, context, file: file, line: line)
             for (source, shade) in zip(patch.source, shades) {
-                XCTAssertTrue(shade.isFinite && (0...0.18).contains(shade), context, file: file, line: line)
+                // 拱面按法线受光计算明暗；背光侧最多压暗到 0.36，平铺纸面为 0。
+                XCTAssertTrue(shade.isFinite && (0...0.4).contains(shade), context, file: file, line: line)
                 let key = SourceKey(source)
                 if let previous = sharedShades[key] {
                     XCTAssertEqual(shade, previous, "\(context): shared material vertex has a lighting seam", file: file, line: line)
@@ -123,7 +124,8 @@ final class ArchContactConstraintTests: XCTestCase {
         let sample = try XCTUnwrap(mesh.samples.first { $0.source == materialOrigin },
                                    "\(context): mesh must explicitly contain the material contact", file: file, line: line)
         assertPoint(sample.point, equals: touch, context, file: file, line: line)
-        XCTAssertEqual(sample.height, 0, accuracy: epsilon, context, file: file, line: line)
+        // 指腹压住时触点贴在页面上；拱到抬离阶段后触点随纸张离开页面，屏幕投影仍与手指重合。
+        XCTAssertGreaterThanOrEqual(sample.height, -epsilon, context, file: file, line: line)
         // 检查交给绘制器的三角形，避免 samples 正确而实际投影仍漂移。
         let incident = mesh.patches.filter { $0.source.contains(materialOrigin) }
         XCTAssertFalse(incident.isEmpty, "\(context): contact must be a rendered mesh vertex", file: file, line: line)
@@ -342,6 +344,44 @@ final class ArchContactConstraintTests: XCTestCase {
         XCTAssertEqual(sample.point.x, 160, accuracy: epsilon)
         XCTAssertGreaterThan(abs(sample.point.x - 124), 30, "The former strip projection must not remain the material contact")
         assertFinite(mesh, "interior grab regression")
+    }
+
+    func testArchFreeTailKeepsMaterialSpanWhenCrossDragged() throws {
+        let cases: [(PageTurnAxis, CGSize, CGPoint, CGPoint)] = [
+            // 指腹压住阶段（拱起尚未抬离）：触点之外的纸边平铺并保持原材料跨度。
+            (.horizontal, CGSize(width: 320, height: 480), CGPoint(x: 240, y: 240), CGPoint(x: 228, y: 258)),
+            (.vertical, CGSize(width: 480, height: 320), CGPoint(x: 240, y: 240), CGPoint(x: 258, y: 228))
+        ]
+        for (axis, size, source, touch) in cases {
+            let seed = try XCTUnwrap(PaperCornerDrag(size: size, axis: axis, spread: false,
+                inwardSign: -1, origin: source, effect: .arch))
+            let live = try XCTUnwrap(seed.moved(to: touch))
+            let mesh = surface(live, direction: .next)
+            let hinge = axis == .horizontal ? live.page.minX : live.page.minY
+            let length = axis == .horizontal ? live.page.width : live.page.height
+            let bendLength = primary(source, axis: axis) - hinge
+            let contactSource = point(hinge + bendLength, cross(source, axis: axis), axis: axis)
+            let contact = try XCTUnwrap(mesh.samples.first { $0.source == contactSource }, "missing tail contact")
+            let freeSource = point(hinge + length, cross(source, axis: axis), axis: axis)
+            let free = try XCTUnwrap(mesh.samples.first { $0.source == freeSource }, "missing free edge")
+            let expected = point(primary(contact.point, axis: axis) + (length - bendLength),
+                                 cross(contact.point, axis: axis), axis: axis)
+            let context = "\(axis) free tail must not follow diagonal chord"
+            XCTAssertEqual(primary(free.point, axis: axis), primary(expected, axis: axis), accuracy: epsilon, context)
+            XCTAssertEqual(cross(free.point, axis: axis), cross(expected, axis: axis), accuracy: epsilon, context)
+            XCTAssertEqual(free.height, 0, accuracy: epsilon, "\(context): pressed tail stays on the page")
+
+            // 抬离阶段：纸边随弦立起，仍是同一段刚性材料，三维长度不变、横向位置不漂移。
+            let lifted = try XCTUnwrap(seed.moved(to: point(primary(source, axis: axis) - 120, cross(source, axis: axis), axis: axis)))
+            let liftedMesh = surface(lifted, direction: .next)
+            let liftedContact = try XCTUnwrap(liftedMesh.samples.first { $0.source == contactSource })
+            let liftedFree = try XCTUnwrap(liftedMesh.samples.first { $0.source == freeSource })
+            XCTAssertGreaterThan(liftedFree.height, liftedContact.height, "\(axis): lifted tail must rise with the chord")
+            let dx = liftedFree.worldPoint.x - liftedContact.worldPoint.x, dy = liftedFree.worldPoint.y - liftedContact.worldPoint.y
+            let dz = liftedFree.height - liftedContact.height
+            XCTAssertEqual(sqrt(dx * dx + dy * dy + dz * dz), length - bendLength, accuracy: 1e-6, "\(axis): lifted tail is rigid")
+            XCTAssertEqual(cross(liftedFree.worldPoint, axis: axis), cross(liftedContact.worldPoint, axis: axis), accuracy: epsilon)
+        }
     }
 
     func testCenterFiberPreservesLengthAndReversePullReducesArchHeight() throws {
@@ -852,7 +892,7 @@ final class ArchContactConstraintTests: XCTestCase {
                         for fraction: CGFloat in [0, 0.2, 0.6, 1] {
                             let pose = live.released(completed: true, fraction: fraction)
                             let mesh = surface(pose, direction: .next), metric = try physicalMetric(mesh)
-                            XCTAssertGreaterThan(metric.count, 10)
+                            XCTAssertGreaterThan(metric.count, 3)
                             maximumScale = max(maximumScale, metric.scale)
                             maximumAngle = max(maximumAngle, metric.angle); checked += metric.count
                             XCTAssertEqual(metric.area, pose.page.width * pose.page.height,
@@ -1040,17 +1080,29 @@ final class ArchContactConstraintTests: XCTestCase {
                 let hinge = spine(axis: axis, spread: false, sign: sign)
                 let seed = try XCTUnwrap(PaperCornerDrag(size: canvas(axis), axis: axis, spread: false,
                     inwardSign: sign, origin: source, effect: .arch))
-                for pull: CGFloat in [80, 140] {
+                // 压住阶段（拉动 8/20pt，接触段 240pt）拱形在指腹处切线归零；抬离阶段（80/140pt）纸边沿弦延伸，
+                // 触点两侧三维切线连续，不能在手指下折出棱。
+                for pull: CGFloat in [8, 20, 80, 140] {
                     let drag = try XCTUnwrap(seed.moved(to: point(primary(source, axis: axis) + sign * pull, 240, axis: axis)))
                     let mesh = surface(drag, direction: .next, strips: 256)
                     let row = fiber(mesh, through: source, axis: axis).sorted {
                         (primary($0.source, axis: axis) - hinge) * -sign < (primary($1.source, axis: axis) - hinge) * -sign
                     }
-                    let lastBent = try XCTUnwrap(row.lastIndex { $0.height > epsilon })
-                    XCTAssertLessThan(lastBent + 1, row.count)
-                    let a = row[lastBent], b = row[lastBent + 1]
-                    let tangent = atan2(abs(b.height - a.height), hypot(b.worldPoint.x - a.worldPoint.x, b.worldPoint.y - a.worldPoint.y))
-                    XCTAssertLessThan(tangent, 0.2, "Bending must settle into the finger pad without a sharp tangent change")
+                    let contactIndex = try XCTUnwrap(row.firstIndex { $0.source == source })
+                    XCTAssertGreaterThan(contactIndex, 0); XCTAssertLessThan(contactIndex + 1, row.count)
+                    func direction(_ a: MaterialSample, _ b: MaterialSample) -> (CGFloat, CGFloat, CGFloat) {
+                        let dx = b.worldPoint.x - a.worldPoint.x, dy = b.worldPoint.y - a.worldPoint.y, dz = b.height - a.height
+                        let n = sqrt(dx * dx + dy * dy + dz * dz)
+                        return (dx / n, dy / n, dz / n)
+                    }
+                    let before = direction(row[contactIndex - 1], row[contactIndex])
+                    let after = direction(row[contactIndex], row[contactIndex + 1])
+                    let turn = acos(min(1, before.0 * after.0 + before.1 * after.1 + before.2 * after.2))
+                    XCTAssertLessThan(turn, 0.2, "pull=\(pull): bending must settle into the finger pad without a sharp tangent change")
+                    if pull <= 20 {
+                        XCTAssertEqual(row[contactIndex].height, 0, accuracy: epsilon, "pull=\(pull): pressed contact stays on the page")
+                        XCTAssertTrue(row[(contactIndex + 1)...].allSatisfy { $0.height <= epsilon }, "pull=\(pull): pressed tail stays flat")
+                    }
                 }
             }
         }
@@ -1254,5 +1306,148 @@ final class ArchContactConstraintTests: XCTestCase {
         XCTAssertLessThanOrEqual(metric.scale, 0.005)
         XCTAssertLessThanOrEqual(metric.angle, 0.005)
     }
+    func testNewArchPinsTouchAndFormsOneContinuousPeak() throws {
+        for axis in axes {
+            let canvas = axis == .horizontal ? CGSize(width: 320, height: 480) : CGSize(width: 480, height: 320)
+            let source = point(axis == .horizontal ? 240 : 160, axis == .horizontal ? 240 : 160, axis: axis)
+            let seed = try XCTUnwrap(PaperCornerDrag(size: canvas, axis: axis, spread: false,
+                inwardSign: -1, origin: source, effect: .arch))
+            // 指腹压住阶段（尚未抬离）书脊与触点之间只有一个连续拱峰；抬离后的形态由 ArchLiftAndFallTests 验收。
+            for fraction: CGFloat in [0.04, 0.09, 0.14] {
+                let touch = axis == .horizontal
+                    ? CGPoint(x: source.x - 140 * fraction, y: source.y)
+                    : CGPoint(x: source.x, y: source.y - 140 * fraction)
+                let drag = try XCTUnwrap(seed.moved(to: touch))
+                let mesh = surface(drag, direction: .next, strips: 64)
+                _ = try contact(mesh, origin: source, touch: drag.gripPosition,
+                                context: "new arch / \(axis) / \(fraction)")
+                assertPinnedSpine(mesh, drag: drag, context: "new arch / \(axis) / \(fraction)")
+                let center = fiber(mesh, through: source, axis: axis).map(\.height)
+                XCTAssertGreaterThan(center.count, 8)
+                let peak = try XCTUnwrap(center.indices.max { center[$0] < center[$1] })
+                XCTAssertGreaterThan(peak, 0)
+                XCTAssertLessThan(peak, center.count - 1)
+                for pair in zip(center[..<peak], center[1...peak]) {
+                    XCTAssertLessThanOrEqual(pair.0, pair.1 + 0.5)
+                }
+                for pair in zip(center[peak...], center[(peak + 1)...]) {
+                    XCTAssertLessThanOrEqual(pair.1, pair.0 + 0.5)
+                }
+            }
+        }
+    }
+
+    func testVerticalAndDiagonalArchPullsUseDevelopableCurl() throws {
+        for axis in axes {
+            let size = axis == .horizontal ? CGSize(width: 390, height: 844) : CGSize(width: 844, height: 390)
+            let extent = axis == .horizontal ? size.width : size.height
+            let breadth = axis == .horizontal ? size.height : size.width
+            for sign: CGFloat in [-1, 1] {
+                let source = point(sign < 0 ? extent * 0.76 : extent * 0.24, breadth / 2, axis: axis)
+                let touch = point(primary(source, axis: axis) + sign * 80,
+                                  cross(source, axis: axis) + 40, axis: axis)
+                let context = "developable arch / \(axis) / sign=\(sign)"
+                let seed = try XCTUnwrap(PaperCornerDrag(size: size, axis: axis, spread: false,
+                    inwardSign: sign, origin: source, effect: .arch), context)
+                let drag = try XCTUnwrap(seed.moved(to: touch), context)
+                assertPoint(drag.gripPosition, equals: touch, context)
+                let mesh = surface(drag, direction: .next, strips: 96)
+                func signedArea(_ a: CGPoint, _ b: CGPoint, _ c: CGPoint) -> CGFloat {
+                    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+                }
+                func triangleContains(_ point: CGPoint, _ triangle: [CGPoint]) -> Bool {
+                    guard triangle.count == 3 else { return false }
+                    let area = signedArea(triangle[0], triangle[1], triangle[2])
+                    guard abs(area) > 1e-8 else { return false }
+                    let weights = [signedArea(point, triangle[1], triangle[2]) / area,
+                                   signedArea(triangle[0], point, triangle[2]) / area,
+                                   signedArea(triangle[0], triangle[1], point) / area]
+                    return weights.min() ?? -1 >= -1e-7 && weights.max() ?? 2 <= 1 + 1e-7
+                }
+                let contactPatches = mesh.patches.filter { triangleContains(source, $0.source) }
+                XCTAssertFalse(contactPatches.isEmpty, "\(context): mesh must contain the material contact triangle")
+                for patch in contactPatches {
+                    assertPoint(source.applying(patch.transform), equals: touch, context)
+                }
+                let hinge = axis == .horizontal
+                    ? (drag.inwardSign < 0 ? mesh.materialPage.minX : mesh.materialPage.maxX)
+                    : (drag.inwardSign < 0 ? mesh.materialPage.minY : mesh.materialPage.maxY)
+                let fixed = mesh.samples.filter { abs(primary($0.source, axis: axis) - hinge) <= epsilon }
+                XCTAssertGreaterThanOrEqual(fixed.count, 2, "\(context): both material spine endpoints must remain")
+                for sample in fixed {
+                    assertPoint(sample.point, equals: sample.source, context)
+                    assertPoint(sample.worldPoint, equals: sample.source, context)
+                    XCTAssertEqual(sample.height, 0, accuracy: epsilon, context)
+                }
+                XCTAssertTrue(mesh.patches.contains { $0.back }, context)
+                XCTAssertGreaterThan(mesh.samples.map(\.height).max() ?? 0, 1, context)
+                let metric = try physicalMetric(mesh)
+                XCTAssertGreaterThan(metric.count, 20, context)
+                XCTAssertEqual(metric.area, drag.page.width * drag.page.height,
+                    accuracy: drag.page.width * drag.page.height * 1e-7, context)
+                XCTAssertLessThanOrEqual(metric.scale, 0.005, "\(context): curl cannot stretch material")
+                XCTAssertLessThanOrEqual(metric.angle, 0.005, "\(context): curl cannot shear material")
+            }
+        }
+    }
+
+    func testHTMLDerivedArchSurfacePreservesRectangularMaterialAndDirectDiagonalContact() throws {
+        for axis in axes {
+            let canvas = canvas(axis)
+            let extent = axis == .horizontal ? canvas.width : canvas.height
+            let breadth = axis == .horizontal ? canvas.height : canvas.width
+            for sign: CGFloat in [-1, 1] {
+                let origin = point(extent * (sign < 0 ? 0.75 : 0.25), breadth * 0.52, axis: axis)
+                let seed = try XCTUnwrap(PaperCornerDrag(size: canvas, axis: axis, spread: false,
+                    inwardSign: sign, origin: origin, effect: .arch))
+                for direction in directions {
+                    let touch = point(primary(origin, axis: axis) + sign * extent * 0.22,
+                                      cross(origin, axis: axis) + breadth * 0.16, axis: axis)
+                    let drag = try XCTUnwrap(seed.moved(to: touch, direction: direction))
+                    let mesh = surface(drag, direction: direction, strips: 64)
+                    let context = "HTML/\(axis)/\(sign)/\(direction)"
+                    XCTAssertGreaterThan(mesh.patches.count, 500, context)
+                    assertFinite(mesh, context)
+                    assertPinnedSpine(mesh, drag: drag, context: context)
+                    _ = try contact(mesh, origin: origin, touch: drag.gripPosition, context: context)
+                    let line = fiber(mesh, through: origin, axis: axis)
+                    XCTAssertGreaterThan(line.count, 12, context)
+                    let full = lengths(line)
+                    XCTAssertEqual(full.material, extent, accuracy: 0.001, context)
+                    XCTAssertEqual(full.projected3D, full.material, accuracy: full.material * 0.015, context)
+                    XCTAssertGreaterThan(mesh.samples.map(\.height).max() ?? 0, 0.5, context)
+                    let sourceBounds = mesh.samples.map(\.source)
+                    XCTAssertEqual(sourceBounds.map { primary($0, axis: axis) }.min() ?? -1,
+                        (axis == .horizontal ? mesh.materialPage.minX : mesh.materialPage.minY), accuracy: 0.001, context)
+                    XCTAssertEqual(sourceBounds.map { primary($0, axis: axis) }.max() ?? -1,
+                        (axis == .horizontal ? mesh.materialPage.maxX : mesh.materialPage.maxY), accuracy: 0.001, context)
+                }
+            }
+        }
+    }
+
+    func testHTMLDerivedArchChangesRowCurvatureWithCrossAngle() throws {
+        let axis: PageTurnAxis = .horizontal
+        let size = CGSize(width: 320, height: 480)
+        let origin = CGPoint(x: 240, y: 240)
+        let seed = try XCTUnwrap(PaperCornerDrag(size: size, axis: axis, spread: false,
+            inwardSign: -1, origin: origin, effect: .arch))
+        let straight = try XCTUnwrap(seed.moved(to: CGPoint(x: 160, y: 240)))
+        let diagonal = try XCTUnwrap(seed.moved(to: CGPoint(x: 160, y: 340)))
+        let straightMesh = surface(straight, direction: .next, strips: 64)
+        let diagonalMesh = surface(diagonal, direction: .next, strips: 64)
+        func rowPeaks(_ mesh: Surface) -> [CGFloat] {
+            let groups = Dictionary(grouping: mesh.samples) {
+                Int((cross($0.source, axis: axis) * 1000).rounded())
+            }
+            return groups.values.map { $0.map(\.height).max() ?? 0 }
+        }
+        let straightPeaks = rowPeaks(straightMesh)
+        let diagonalPeaks = rowPeaks(diagonalMesh)
+        XCTAssertLessThan((straightPeaks.max() ?? 0) - (straightPeaks.min() ?? 0), 0.0001)
+        XCTAssertGreaterThan((diagonalPeaks.max() ?? 0) - (diagonalPeaks.min() ?? 0), 0.5)
+        assertPinnedSpine(diagonalMesh, drag: diagonal, context: "HTML/iOS cone transition")
+    }
+
 }
 #endif

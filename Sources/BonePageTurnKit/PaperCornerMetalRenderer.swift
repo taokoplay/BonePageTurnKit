@@ -89,13 +89,30 @@ final class PaperCornerMetalRenderer {
     /// 纹理上传完成后只作为着色器输入读取，跨队列期间不写入纹理或其元数据。
     struct TextureSnapshot: @unchecked Sendable {
         fileprivate let image: CGImage
-        fileprivate let texture: MTLTexture
+        let texture: MTLTexture
     }
-    private struct TextureInputs: Sendable {
+    /// 卷页和水墨共享同一套非 sRGB、左上原点的只读页面纹理；不用于需 mip 层的折动页。
+    struct TextureInputs: Sendable {
         let current: CGImage
         let target: CGImage
         let cachedCurrent: TextureSnapshot?
         let cachedTarget: TextureSnapshot?
+
+        /// - Parameters: current/target: 本笔实际位图；cachedCurrent/cachedTarget: 候选预取；device: 渲染设备。
+        init(current: CGImage, target: CGImage, cachedCurrent: TextureSnapshot?, cachedTarget: TextureSnapshot?,
+             device: MTLDevice) {
+            /// 仅返回本图在同设备上的可采样纹理，避免外观变化或缓存错配时串页。
+            func compatible(_ cached: TextureSnapshot?, with image: CGImage) -> TextureSnapshot? {
+                guard let cached, cached.image === image, cached.texture.device.registryID == device.registryID,
+                      cached.texture.width == image.width, cached.texture.height == image.height,
+                      cached.texture.textureType == .type2D, cached.texture.usage.contains(.shaderRead) else { return nil }
+                return cached
+            }
+            self.current = current
+            self.target = target
+            self.cachedCurrent = compatible(cachedCurrent, with: current)
+            self.cachedTarget = compatible(cachedTarget, with: target)
+        }
 
         var uploadCount: Int { (cachedCurrent == nil ? 1 : 0) + (cachedTarget == nil ? 1 : 0) }
 
@@ -172,8 +189,10 @@ final class PaperCornerMetalRenderer {
          readingOrder: ReaderReadingOrder = .leftToRight, effect: PageTurnEffect = .curl,
          backsideTextOpacity: Float = 0, defersTextureUpload: Bool = false) throws {
         context = try PaperCornerMetalContext.shared.get()
-        self.size = size; self.axis = axis; self.direction = direction; self.spread = spread; self.strips = strips
+        self.size = size; self.axis = axis; self.direction = direction; self.spread = spread
         spreadCurlAxis = spread && effect == .curl ? axis : nil
+        // 拱页的网格在实时拖动中必须优先保证帧间隔；64 条带已覆盖连续弧线，避免 128 条带积压触点。
+        self.strips = effect == .arch ? min(64, strips) : strips
         self.readingOrder = readingOrder
         self.backsideTextOpacity = backsideTextOpacity
         maximumVertices = effect == .arch ? 32_768 : 8_192
@@ -181,15 +200,8 @@ final class PaperCornerMetalRenderer {
         let components = rgb?.components ?? [1, 1, 1, 1]
         color = components.count >= 3 ? SIMD4(Float(components[0]), Float(components[1]), Float(components[2]), 1)
             : SIMD4(repeating: Float(components.first ?? 1))
-        func compatible(_ cached: TextureSnapshot?, with image: CGImage) -> TextureSnapshot? {
-            guard let cached, cached.image === image,
-                  cached.texture.device.registryID == context.device.registryID,
-                  cached.texture.width == image.width, cached.texture.height == image.height else { return nil }
-            return cached
-        }
         let inputs = TextureInputs(current: current, target: target,
-            cachedCurrent: compatible(cachedCurrentTexture, with: current),
-            cachedTarget: compatible(cachedTargetTexture, with: target))
+            cachedCurrent: cachedCurrentTexture, cachedTarget: cachedTargetTexture, device: context.device)
         if defersTextureUpload, inputs.uploadCount > 0 { deferredTextures = inputs }
         else { bindTextures(try inputs.load(using: context.loader), uploadCount: inputs.uploadCount) }
         for _ in 0..<3 {
@@ -491,9 +503,9 @@ final class PaperCornerMetalRenderer {
         if drag.gestureProgress == 0 { rectangle(page, material: returning ? 1 : 0); return }
         if drag.gestureProgress == 1, drag.archContactStrength == 0 { rectangle(page, material: returning ? 0 : 1); return }
         let sourcePage = PaperArchGeometry.materialPage(for: drag, direction: direction)
+        let mesh = PaperArchGeometry.mesh(for: drag, direction: direction, stripCount: strips, readingOrder: readingOrder)
         if spread { rectangle(page, material: 0); rectangle(sourcePage, material: 1) }
         else { rectangle(page, material: 1) }
-        let mesh = PaperArchGeometry.mesh(for: drag, direction: direction, stripCount: strips, readingOrder: readingOrder)
         for shade in mesh.shadow { vertex(shade.point, material: 3, shade: Float(shade.opacity)) }
         for (patchIndex, patch) in mesh.patches.enumerated() {
             for (vertexIndex, source) in patch.source.enumerated() {

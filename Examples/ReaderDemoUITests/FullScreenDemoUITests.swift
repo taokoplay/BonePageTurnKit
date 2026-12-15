@@ -585,6 +585,33 @@ final class FullScreenDemoUITests: XCTestCase {
         capture(app, "全屏连续滚屏")
     }
 
+    func testDuoModeAppliesAndTurnsBothWaysOnBothAxes() throws {
+        let app = launch(); defer { app.terminate() }
+        let canvas = app.otherElements["fullscreen-reader-canvas"]
+        let body = app.textViews["fullscreen-demo-body"]
+        XCTAssertTrue(body.waitForExistence(timeout: 15), "阅读正文未就绪")
+        if !app.buttons["reader-settings-button"].isHittable {
+            canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.85)).tap()
+            wait { app.buttons["reader-settings-button"].isHittable }
+        }
+        let initialFrame = canvas.frame
+        for axis in ["纵向", "横向"] {
+            mode("duo", axis: axis, app: app)
+            wait { !app.buttons["reader-settings-button"].isHittable }
+            XCTAssertEqual(canvas.frame, initialFrame)
+            let first = try XCTUnwrap(body.value as? String)
+            if axis == "横向" { canvas.swipeLeft() } else { canvas.swipeUp() }
+            wait { (body.value as? String).map { $0 != first } == true }
+            if axis == "横向" { canvas.swipeRight() } else { canvas.swipeDown() }
+            wait { (body.value as? String) == first }
+            showMenu(app)
+            XCTAssertEqual(app.staticTexts["reader-state"].label, "\(axis)Duo 玻璃折页")
+        }
+        action("半翻预览 50%", button: "reader-debug", app: app)
+        wait { app.staticTexts["reader-notice"].label.contains("已停在半翻状态") }
+        capture(app, "Duo 横向左书脊 50%")
+    }
+
     func testSingleBookTurnCommitsDiagonalPullAfterHoldingStill() {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait

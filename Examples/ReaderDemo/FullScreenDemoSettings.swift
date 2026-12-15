@@ -112,6 +112,7 @@ struct FullScreenDemoSettings: Codable, Equatable {
         case "inkwash": return .inkwash
         case "icecrack": return .icecrack
         case "wave": return .wave
+        case "duo": return .duo
         case "bookTurn": return .bookTurn
         default: preconditionFailure("请先校验翻页效果")
         }
@@ -300,7 +301,7 @@ private extension FullScreenDemoSettings {
         if pageLayout != "single", motion != "wholePage" {
             throw SettingsError(message: "当前双页与自适应示例需要整页运动：每侧阅读外壳通过公开双页容器组合。请选择“整页运动”。")
         }
-        if ["cover", "curl", "arch", "burn", "glitch", "fold", "shatter", "inkwash", "icecrack", "wave", "bookTurn"].contains(effect), motion != "wholePage" {
+        if ["cover", "curl", "arch", "burn", "glitch", "fold", "shatter", "inkwash", "icecrack", "wave", "duo", "bookTurn"].contains(effect), motion != "wholePage" {
             throw SettingsError(message: "覆盖、卷曲、拱形与整页 GPU 翻页需要整页运动，包括背景、页眉和页脚。")
         }
         if pageLayout == "adaptive", spine != "automatic" {
@@ -393,6 +394,7 @@ extension FullScreenDemoSettings {
                 .init("curl", "卷曲纸张"), .init("arch", "拱形纸张"), .init("burn", "火焰烧穿"),
                 .init("glitch", "电视故障"), .init("fold", "折纸翻页"), .init("shatter", "碎片飞散"),
                 .init("inkwash", "水墨晕染"), .init("icecrack", "破冰融霜"), .init("wave", "浪潮"),
+                .init("duo", "Duo 玻璃折页"),
                 .init("bookTurn", "立体纸页"),
                 .init("continuous", "连续阅读")])),
             .init("axis", "翻页方向", .choice(\.axis, [.init("horizontal", "横向"), .init("vertical", "纵向")])),

@@ -9,7 +9,7 @@ extension PageTurnEffect {
     /// 共用两页快照纹理和整页 GPU 提交路径。
     var isWholePageMetalEffect: Bool {
         switch self {
-        case .burn, .glitch, .fold, .shatter, .inkwash, .icecrack, .wave, .bookTurn: return true
+        case .burn, .glitch, .fold, .shatter, .inkwash, .icecrack, .wave, .duo, .bookTurn: return true
         default: return false
         }
     }
@@ -24,31 +24,32 @@ extension PageTurnEffect {
     }
 
     /// 点击翻页收尾时长相对基准（0.36s）的倍率；对齐参考实现整页播放时长
-    /// （火焰 633ms、故障 1067ms、折纸 560ms、碎片 560ms、水墨 750ms、破冰 800ms、浪潮 850ms）。
+    /// （火焰 633ms、故障 1067ms、折纸 560ms、碎片 560ms、水墨 594ms、破冰 800ms、浪潮 850ms）。
     var releaseDurationScale: Double {
         switch self {
         case .burn: return 1.75
         case .glitch: return 2.95
         case .fold, .shatter: return 1.55
-        case .inkwash: return 2.08
+        case .inkwash: return 1.65
         case .icecrack: return 2.22
         case .wave: return 2.35
+        case .duo: return 0.8
         default: return 1
         }
     }
 
-    /// 触点作为效果原点：起火点、落墨点、裂源、浪源、碎裂波；上一页点击仍取运动侧页缘中点。
+    /// 需要起始原点的整页效果。水墨单独跟踪页边到指尖的滑线，不用触点作为扩散原点。
     var usesTouchOrigin: Bool {
         switch self {
-        case .burn, .inkwash, .icecrack, .wave, .shatter, .bookTurn: return true
+        case .burn, .icecrack, .wave, .shatter, .bookTurn: return true
         default: return false
         }
     }
 
-    /// 拖动中原点持续跟随手指：破冰融霜手指移到哪里融到哪里，水墨／浪潮／碎片同理。
+    /// 破冰、浪潮与碎片在拖动中持续更新触点。
     var originFollowsFinger: Bool {
         switch self {
-        case .inkwash, .icecrack, .wave, .shatter: return true
+        case .icecrack, .wave, .shatter: return true
         default: return false
         }
     }
@@ -63,6 +64,7 @@ extension PageTurnEffect {
         case .inkwash: return "inkwashFragment"
         case .icecrack: return "icecrackFragment"
         case .wave: return "waveFragment"
+        case .duo: return "duoGlassFragment"
         default: return "burnFragment"
         }
     }
@@ -153,7 +155,7 @@ final class PaperEffectMetalContext {
         return cachedShardPipelines!
     }
 
-    /// 通用效果头部：所有效果 uniforms 的前 8 个 float，保证 Swift 端统一写入。
+    /// 通用效果头部；水墨采用独立的逐帧常量布局。
     private static let commonSource = """
     #include <metal_stdlib>
     using namespace metal;
@@ -175,8 +177,8 @@ final class PaperEffectMetalContext {
 
     struct EffectHeader {
         float2 viewport;    // 页面 pt 尺寸
-        float  progress;    // 0…1
-        float  direction;   // +1 next / -1 previous
+        float  progress;    // 0…1；Duo 在此传入折叠程度，0 展平，1 收拢
+        float  direction;   // 常规效果为翻页方向；Duo 的正值表示转轴位于坐标最小端
         float2 origin;      // 触点原点（顶部原点 pt）
         float  isVertical;  // 1 = 纵向翻页
         float  time;        // 墙钟秒数：手指停住时浪花仍随时间翻滚
@@ -428,68 +430,121 @@ final class PaperEffectMetalContext {
     """
 
     private static let inkwashSource = """
-    // 水墨晕染：从触点洇开的湿墨。四层噪声构成自然化距离场，墨面、细湿边、
-    // 触点沉墨与飞溅墨点按参考实现合成；墨色以 multiply 压进纸面，目标页随
-    // 纸底显露遮罩从墨团内部逐渐交接。反向只在内部镜像落墨中心，正文不翻转。
+    // 墨锋从来页侧向对边洇开。方向只改变遮罩，两页文字始终按原始 UV 采样。
     struct InkWashUniforms {
-        EffectHeader header;
-        float travel;    // 手指离开按下点的累计距离；墨锋半径必须始终包含手指
-        float pad0;
+        float2 viewport; // 页面点尺寸
+        float direction; // 正值从右／下边缘进入，负值从左／上边缘进入
+        float vertical;  // 纵向沿 y 轴推进
+        float progress;  // 半径相对铺满全页的比例，独立于判页进度
+        float radius;    // 未叠加纸纹的墨锋半径，单位 pt
+        float center;    // 圆心在来页边上的交叉轴坐标，单位 pt
+        float scale;     // 墨边宽度与纸纹的尺度
+        float4 bounds;   // 段数、最深处、交叉轴最小和最大位置，快速排除干纸。
+        float2 trail[6]; // 折线终点，使用从来页边开始的物理坐标。
+        float lengths[6]; // 各段长度，单位 pt。
+        float taper;     // 每经过一单位弧长，局部半径减少的量。
+        float shift;     // 切点相对垂足向笔根偏移的比例。
     };
+
+    // 给定纸面位置与滑线，返回湿边向内深度和该处的扩散半径（纸纹单位）。
+    // 每段半径沿弧长线性递减，最深处在相切点或段端，不会在采样点之间跳出独立的圆。
+    float2 inkStrokeDepth(float2 point, constant InkWashUniforms &u) {
+        float pad = u.radius + 42.0 * u.scale; // 笔根最宽，连同纸纹和浅晕一起裁剪。
+        if (point.x > u.bounds.y + pad || point.y < u.bounds.z - pad || point.y > u.bounds.w + pad) { return float2(-100.0, 0.0); }
+        float2 start = float2(0.0, u.center); // 按下点投影到来页边，整笔不移动起点。
+        float radius = u.radius; // 当前段起点已洇开的物理半径。
+        float2 best = float2(-pad, 0.0); // 最深湿边决定覆盖范围，局部半径决定墨色浓淡。
+        bool hasReturnSegment = false; // 已进入折返段后，新笔会叠上较早洇开的笔腹。
+        for (int i = 0; i < int(u.bounds.x); ++i) {
+            float span = u.lengths[i]; // 本段弧长，重复采样按零长度处理。
+            float2 axis = (u.trail[i] - start) / max(span, 0.0001); // 本段的单位方向。
+            float2 delta = point - start; // 纸面位置相对段起点的偏移。
+            float side = abs(delta.x * axis.y - delta.y * axis.x); // 到滑线的垂直距离。
+            float along = clamp(dot(delta, axis) - u.shift * side, 0.0, span); // 最早洇到该位置的线段内切点。
+            float local = radius - u.taper * along; // 笔根比新鲜的笔尖扩散得更宽。
+            float depth = local - length(delta - axis * along); // 纸面位置距该段湿边的深度。
+            hasReturnSegment = hasReturnSegment || u.trail[i].x < start.x;
+            if (hasReturnSegment) {
+                float feather = 14.0 * u.scale; // 两段湿边接近时连续过渡，避免浓淡突变留下一道斜线。
+                best.y = mix(best.y, local, smoothstep(-feather, feather, depth - best.x));
+                best.x = max(best.x, depth);
+            } else if (depth > best.x) { best = float2(depth, local); }
+            radius -= u.taper * span;
+            start = u.trail[i];
+        }
+        return best / u.scale;
+    }
 
     fragment float4 inkwashFragment(EffectVertexOut in [[stage_in]],
                                     texture2d<float> current [[texture(0)]],
                                     texture2d<float> target [[texture(1)]],
                                     constant InkWashUniforms &u [[buffer(0)]]) {
         constexpr sampler imageSampler(coord::normalized, address::clamp_to_edge, filter::linear);
-        float2 px = in.uv * u.header.viewport;
-        // 原点即落墨点，两个方向都不做镜像：手指在哪，墨就在哪。
-        float2 center = u.header.origin;
-        float maximumRadius = length(u.header.viewport) * 1.08;
-        float2 delta = (px - center) * float2(0.98, 0.92);
-        float terrain = (fxNoise(px / 142.0, 31u) - 0.5) * 150.0
-            + (fxNoise(px / 54.0, 37u) - 0.5) * 62.0
-            + (fxNoise(px / 22.0, 41u) - 0.5) * 22.0
-            + (fxNoise(px / 8.0, 43u) - 0.5) * 9.0;
-        float field = max(0.0, length(delta) + terrain);
-        float arrival = pow(clamp((field - 12.0) / maximumRadius, 0.0, 1.0), 1.0 / 0.88);
-        float normalized = fxPhase(u.header.progress, 0.025, 0.975);
-        float spread = fxSmooth(fxPhase(normalized, 0.0, 0.74));
-        float textProgress = fxSmooth(fxPhase(normalized, 0.01, 0.30));
-        // 中心退墨推迟到收尾段：拖动中墨始终润在手指下方，跟随感更直接。
-        float centerFade = fxSmooth(fxPhase(normalized, 0.55, 0.98));
-        float fade = fxSmooth(fxPhase(normalized, 0.62, 0.99));
-        // 墨锋始终包含手指：拖动距离作为半径下限，向左拖时墨边跟随指尖推进（参照火焰烧穿）。
-        float radius = max(7.0 + maximumRadius * (0.012 + 0.988 * pow(spread, 0.84)), u.travel + 60.0);
-        float edge = field - radius;
-        float soak = -edge;
-        float fiber = fxNoise(px / 18.0, 53u);
-        float inkAge = fxSmooth(clamp((normalized - arrival) / 0.48, 0.0, 1.0));
-        float freshness = 1.0 - inkAge * 0.32;
-        float spreadArea = fxSmooth(clamp((soak + 18.0) / 44.0, 0.0, 1.0));
-        float centerWindow = exp(-pow(field / 152.0, 2.0));
-        float textCoverage = fxSmooth(clamp((spreadArea - 0.08) / 0.36, 0.0, 1.0));
-        float localText = textCoverage * (0.97 + textProgress * 0.03) * (0.95 + fiber * 0.05);
-        // 墨团覆盖到哪里，页面就替换到哪里（参考实现文字遮罩的等效整页交接）：
-        // 源页文字随覆盖即时退场，避免新旧两页文字在过渡区叠影。
-        float4 color = mix(current.sample(imageSampler, in.uv), target.sample(imageSampler, in.uv), clamp(localText, 0.0, 1.0));
-        float pooledInk = exp(-pow(field / max(26.0, radius * 0.16), 2.0));
-        float interiorBase = fxSmooth(clamp((soak + 14.0) / 52.0, 0.0, 1.0));
-        float granule = 0.58 + fiber * 0.55;
-        float wetRim = exp(-pow(edge / 9.0, 2.0));
-        float spatter = (edge > 2.0 && edge < 160.0 && fiber > 0.87) ? (fiber - 0.87) * 5.0 : 0.0;
-        float centerWashFade = clamp(centerWindow * (0.12 + centerFade * 1.05), 0.0, 1.0);
-        float interiorInk = interiorBase * 0.42 * granule * (1.0 - centerWashFade);
-        float rimInk = wetRim * (0.46 + freshness * 0.3) * (1.0 - centerWashFade * 0.85);
-        float centerDeposit = pooledInk * 0.3 * (1.0 - centerWashFade * 0.96);
-        float globalInkFade = 1.0 - fade * 0.92;
-        float paperGrain = 0.84 + fiber * 0.16;
-        float alpha = (interiorInk + rimInk + centerDeposit + spatter * 0.55)
-            * globalInkFade * (0.66 + freshness * 0.34) * paperGrain;
-        float washAlpha = min(0.92, alpha) * 0.9;
-        float tone = (30.0 + interiorBase * 16.0) / 255.0;
-        float3 wash = float3(tone, tone + 4.0 / 255.0, tone + 2.0 / 255.0);
-        color.rgb *= 1.0 - washAlpha + washAlpha * wash;
+        if (u.progress <= 0.0) { return current.sample(imageSampler, in.uv); }
+        if (u.progress >= 1.0) { return target.sample(imageSampler, in.uv); }
+        float2 px = in.uv * u.viewport; // 纸纹固定在纸面，回拖时沿原路退墨。
+        float position = u.vertical > 0.5 ? px.y : px.x; // 翻页轴上的点坐标。
+        float extent = u.vertical > 0.5 ? u.viewport.y : u.viewport.x; // 翻页轴长。
+        float axial = u.direction > 0.0 ? extent - position : position; // 只交换来页边，不镜像触点。
+        float lateral = (u.vertical > 0.5 ? px.x : px.y) - u.center; // 圆心两侧按点等距扩散。
+        float travel = u.radius / u.scale; // 按实际墨圈大小落墨，不随触点到远角的距离改变。
+        bool writing = u.bounds.x > 0.0; // 点击没有滑线，保留原有的页边落墨。
+        float spread = smoothstep(36.0, 96.0, travel); // 无轨迹时从点击落点向外揭页。
+        float wetRadius = travel; // 点击时扣除纸边内缩量，手势按所在笔段的局部半径计算。
+        float depth; // 同一轮廓决定染墨、湿边与揭页。
+        if (writing) {
+            float2 stroke = inkStrokeDepth(float2(axial, lateral + u.center), u); // 笔尖和笔根分别按局部洇宽稀释。
+            depth = stroke.x;
+            wetRadius = stroke.y;
+        } else {
+            float inset = 14.0 * (1.0 - spread); // 点击在纸内落墨。
+            wetRadius -= inset * min(1.0, travel / 36.0);
+            depth = wetRadius - length(float2(axial - inset * u.scale, lateral)) / u.scale;
+        }
+        float entry = smoothstep(0.0, 9.0, travel); // 起笔与回撤共用墨色强度。
+        // 纸纹扰动最大 18，湿边外直接读原页或新页。
+        if (depth > 90.0) { return target.sample(imageSampler, in.uv); }
+        if (depth < -42.0) { return current.sample(imageSampler, in.uv); }
+
+        // 水先沿疏松处渗开，细纤维顺着水路分岔。纹理固定在纸上，不随帧时间漂移。
+        float2 paper = px / u.scale; // 纸纹单位不随显示倍率变化。
+        float2 skew = float2(0.8 * paper.x + 0.6 * paper.y, 0.8 * paper.y - 0.6 * paper.x + 8192.0); // 错开两组纹理方向。
+        float cloud = fxNoise(skew / 78.0, 31u); // 大片吸水差异。
+        float vein = fxNoise((paper + cloud * float2(24.0, -19.0) + 64.0) / 26.0, 37u); // 顺纸性弯曲的水路。
+        float2 flow = skew + float2(vein, cloud) * 16.0; // 水路引导渗色，避免规则的方格颗粒。
+        float fiber = fxNoise(flow / float2(5.5, 8.0), 41u); // 纤维束。
+        float grain = fxNoise((paper + fiber * 2.5) / 1.6, 43u); // 纤维末端细小的留白。
+        float terrain = (cloud - 0.5) * 10.0 + (vein - 0.5) * 14.0
+                      + (fiber - 0.5) * 8.0 + (grain - 0.5) * 4.0; // 总偏移不超过 18 个纸纹单位。
+        float dilution = smoothstep(8.0, 65.0, wetRadius); // 同一笔墨洇得越宽，单位纸面上的颜料越少。
+        float soak = depth + terrain * mix(0.22, 1.0, dilution); // 新鲜笔锋保留方向，陈墨顺着水路散开。
+        if (soak <= -24.0) { return current.sample(imageSampler, in.uv); }
+        if (soak >= 72.0) { return target.sample(imageSampler, in.uv); }
+
+        // 从同一笔的湿边向内退一层才露新字，刚经过的笔尖仍只染旧纸。
+        float revealDepth = writing ? depth - 19.0 + terrain * 0.5 * dilution
+                                    : depth - 22.0 * (1.0 - spread) + terrain * spread;
+        float reveal = smoothstep(1.0, 12.0, revealDepth); // 只在窄带交接两页。
+        float4 color = current.sample(imageSampler, in.uv);
+        if (reveal > 0.0) { color = mix(color, target.sample(imageSampler, in.uv), reveal); }
+        // 由淡及浓叠染，深色留在笔腹和局部积墨处，不能沿揭页边界画一圈等宽黑线。
+        float load = 0.41 * vein + 0.32 * cloud + 0.19 * fiber + 0.08 * grain; // 纸面留住颜料的比例。
+        float water = smoothstep(-18.0, 2.0, soak) * (0.04 + 0.14 * load); // 水迹先于浓墨到达。
+        float wash = smoothstep(-3.0, 7.0, soak) * (0.06 + 0.27 * load); // 随水路散开的淡墨。
+        float pool = smoothstep(-1.0, 3.0, soak) * smoothstep(0.48, 0.86, load); // 疏密不均的积墨。
+        float fringe = (1.0 - smoothstep(0.0, 2.4, abs(soak + 2.0))) * dilution; // 刚落笔时还没有退水痕。
+        float core = smoothstep(0.02, 0.95, (depth + 0.15 * terrain) / max(4.0, wetRadius)); // 越靠近笔腹，墨色越深。
+        float fresh = (1.0 - dilution) * (0.43 + 0.12 * fiber) * core; // 新落下的墨随扩散稀释。
+        float stain = core * (0.12 + 0.14 * load) * (1.0 - smoothstep(40.0, 72.0, soak)); // 湿润笔腹比外侧晚退墨，避免中线发白。
+        float clear = 1.0 - smoothstep(14.0 + 10.0 * vein, 53.0 + 19.0 * cloud, soak); // 各处退水速度不同。
+        float density = min(0.88, (water + wash + 0.22 * pool + fresh + 0.20 * fringe * fiber) * clear + stain); // 透出纸色，不留实心外框。
+        float alpha = density * entry * (1.0 - smoothstep(0.80, 1.0, u.progress)); // 收尾与退墨不留残影。
+        // 从纸面两侧估计底色，整页使用同一种墨，避免按单个字的亮度反转笔画。
+        float3 margins = current.sample(imageSampler, float2(0.025, 0.37)).rgb
+                       + current.sample(imageSampler, float2(0.975, 0.63)).rgb;
+        float night = 1.0 - smoothstep(0.22, 0.52, dot(margins, float3(0.15, 0.295, 0.055)));
+        float3 pigment = mix(float3(0.035, 0.048, 0.066), float3(0.57, 0.64, 0.69), night); // 日间青黑，夜间浅灰蓝。
+        color.rgb = mix(color.rgb, pigment, alpha * (1.0 - 0.25 * night));
         return color;
     }
     """
@@ -702,12 +757,13 @@ final class PaperEffectMetalContext {
     /// 全部效果共用一个着色库：同一顶点函数与噪声函数，仅片段函数按效果区分。
     static let shader = commonSource + "\n" + burnSource + "\n" + glitchSource + "\n" + foldSource
         + "\n" + shatterSource + "\n" + inkwashSource + "\n" + icecrackSource + "\n" + waveSource
-        + "\n" + shardSource
+        + "\n" + shardSource + "\n" + DuoGlassShader.source
 }
 
 // MARK: - 通用 GPU 绘制器
 
 /// 整页 GPU 翻页效果的通用绘制器：两张整页快照纹理 + 全屏两三角形，
+/// 每帧只更新 uniform。Duo 为参与折动的页面纹理准备 mip 层级供磨砂采样。
 @MainActor
 final class PaperEffectMetalRenderer {
     enum Failure: Error { case context, texture, buffer, pipeline }
@@ -722,7 +778,6 @@ final class PaperEffectMetalRenderer {
     private static func uniformFloatCount(of effect: PageTurnEffect) -> Int {
         switch effect {
         case .burn: return 12
-        case .inkwash: return 10
         case .glitch, .fold, .wave: return 8
         case .icecrack: return 8 + 35 * 6
         case .shatter: return 8
@@ -746,10 +801,14 @@ final class PaperEffectMetalRenderer {
     let rendersBookSheetOnly: Bool
     private let primaryTexture: MTLTexture
     private let secondaryTexture: MTLTexture
-    private let uniforms: MTLBuffer
+    /// 水墨落定后交给当前页缓存；其他整页效果保留原有纹理格式和生命周期。
+    let targetPageSnapshot: PaperCornerMetalRenderer.TextureSnapshot?
+    /// 本笔准备时实际上传的张数，不含空闲预取。
+    let textureUploadCount: Int
+    private let uniforms: MTLBuffer?
     let device: MTLDevice
     private let viewport: SIMD2<Float>
-    private let effect: PageTurnEffect
+    fileprivate let effect: PageTurnEffect
     private let unfoldsTargetPage: Bool
     private let shaderDirection: Float
     private let axis: PageTurnAxis
@@ -758,12 +817,13 @@ final class PaperEffectMetalRenderer {
     private let ignition3Bias: Float
     private let radiusBase: Float
     private(set) var origin: SIMD2<Float>
-    private let initialOrigin: SIMD2<Float>
     /// 碎片飞散的确定性拓扑（延迟升序＝绘制次序）与每帧顶点缓冲、几何管线。
     private let shardSeeds: [ShardSeed]
-    private let shardVertexBuffer: MTLBuffer
+    private let shardVertexBuffer: MTLBuffer?
     private let shardPipelines: (background: MTLRenderPipelineState, shards: MTLRenderPipelineState)?
     private var shaderProgress: Float
+    /// 本帧实际绘制的笔迹和墨圈；离屏只传进度时使用居中圆。
+    var inkFront: InkWashFront?
 
     /// - Parameters:
     ///   - current/target: 两页原始快照。
@@ -771,12 +831,16 @@ final class PaperEffectMetalRenderer {
     ///   - effect: 整页 GPU 效果。
     ///   - direction: 逻辑翻页方向。
     ///   - axis: 翻页轴。
-    ///   - origin: 触点原点（顶部原点 pt）；起火点、落墨点或裂源。
+    ///   - origin: 起火点或裂源等触点（顶部原点 pt）；水墨不使用。
+    ///   - readingOrder: 决定水墨的横向来页侧、Duo 和立体纸页的折叠取向。
+    ///   - cachedCurrentTexture/cachedTargetTexture: 当前页与目标页候选纹理，水墨复用前再次校验位图与设备。
     /// - Throws: 设备不可用、管线编译或纹理／缓冲创建失败。
     init(current: CGImage, target: CGImage, size: CGSize, effect: PageTurnEffect,
          direction: PageTurnDirection, axis: PageTurnAxis, origin: CGPoint,
          readingOrder: ReaderReadingOrder = .leftToRight, spread: Bool = false,
-         rendersBookSheetOnly: Bool = false) throws {
+         rendersBookSheetOnly: Bool = false,
+         cachedCurrentTexture: PaperCornerMetalRenderer.TextureSnapshot? = nil,
+         cachedTargetTexture: PaperCornerMetalRenderer.TextureSnapshot? = nil) throws {
         guard effect.isWholePageMetalEffect else { throw Failure.context }
         guard let shared = try? PaperEffectMetalContext.shared.get() else { throw Failure.context }
         context = shared
@@ -790,13 +854,22 @@ final class PaperEffectMetalRenderer {
         }
         viewport = SIMD2(Float(max(1, size.width)), Float(max(1, size.height)))
         self.effect = effect
-        let unfoldsTargetPage = effect == .bookTurn && direction == .previous
+        let unfoldsTargetPage = (effect == .duo || effect == .bookTurn) && direction == .previous
         self.unfoldsTargetPage = unfoldsTargetPage
         shaderProgress = unfoldsTargetPage ? 1 : 0
-        shaderDirection = direction == .next ? 1 : -1
+        if effect == .duo {
+            // 前后翻共用书脊：LTR 左侧、RTL 右侧，纵向位于上侧。
+            let hingeAtMaximum = axis == .horizontal && readingOrder == .rightToLeft
+            shaderDirection = hingeAtMaximum ? -1 : 1
+        } else if effect == .inkwash {
+            // 横向 RTL 对调来页侧；纵向不随阅读顺序改变，上一页总从对边进入。
+            let nextFromMinimum = PaperSpreadGeometry.frontIsMinimum(axis: axis, readingOrder: readingOrder)
+            shaderDirection = (direction == .next) == nextFromMinimum ? -1 : 1
+        } else {
+            shaderDirection = direction == .next ? 1 : -1
+        }
         self.axis = axis
         self.origin = SIMD2(Float(origin.x), Float(origin.y))
-        initialOrigin = self.origin
         radiusBase = axis == .horizontal ? viewport.x : viewport.y
         ignition3 = SIMD2(viewport.x * 0.27, viewport.y * 0.975)
         ignition3Bias = viewport.x * 0.54
@@ -806,17 +879,37 @@ final class PaperEffectMetalRenderer {
         // CPU 每帧展开 240 顶点，片元零循环，保证满帧。
         shardSeeds = effect == .shatter ? Self.shardSeeds(viewport: size, axis: axis, direction: direction) : []
         shardPipelines = effect == .shatter ? try shared.shardPipelines() : nil
-        guard let shardVertexBuffer = shared.device.makeBuffer(length: 80 * 3 * 6 * 4, options: .storageModeShared) else { throw Failure.buffer }
-        self.shardVertexBuffer = shardVertexBuffer
-        let primaryImage = unfoldsTargetPage ? target : current
-        let secondaryImage = unfoldsTargetPage ? current : target
-        guard let primaryTexture = try? shared.loader.newTexture(cgImage: primaryImage),
-              let secondaryTexture = try? shared.loader.newTexture(cgImage: secondaryImage) else { throw Failure.texture }
-        self.primaryTexture = primaryTexture
-        self.secondaryTexture = secondaryTexture
-        let byteCount = Self.uniformFloatCount(of: effect) * 4
-        guard let uniforms = shared.device.makeBuffer(length: byteCount, options: .storageModeShared) else { throw Failure.buffer }
-        self.uniforms = uniforms
+        if effect == .shatter {
+            guard let buffer = shared.device.makeBuffer(length: 80 * 3 * 6 * 4, options: .storageModeShared) else { throw Failure.buffer }
+            shardVertexBuffer = buffer
+        } else { shardVertexBuffer = nil }
+        if effect == .inkwash {
+            // 水墨只在原始 UV 上采样，不交换前后页；命中纹理时连加载器调用也省掉。
+            let inputs = PaperCornerMetalRenderer.TextureInputs(current: current, target: target,
+                cachedCurrent: cachedCurrentTexture, cachedTarget: cachedTargetTexture, device: shared.device)
+            guard let pages = try? inputs.load(using: shared.loader) else { throw Failure.texture }
+            primaryTexture = pages.current.texture
+            secondaryTexture = pages.target.texture
+            targetPageSnapshot = pages.target
+            textureUploadCount = inputs.uploadCount
+        } else {
+            // Duo 的第一张纹理始终是折动页，第二张始终是静止底页。
+            let primaryImage = unfoldsTargetPage ? target : current
+            let secondaryImage = unfoldsTargetPage ? current : target
+            let primaryOptions: [MTKTextureLoader.Option: Any]? = effect == .duo ? [.generateMipmaps: true] : nil
+            guard let primaryTexture = try? shared.loader.newTexture(cgImage: primaryImage, options: primaryOptions),
+                  let secondaryTexture = try? shared.loader.newTexture(cgImage: secondaryImage) else { throw Failure.texture }
+            self.primaryTexture = primaryTexture
+            self.secondaryTexture = secondaryTexture
+            targetPageSnapshot = nil
+            textureUploadCount = 2
+        }
+        if effect == .inkwash { uniforms = nil }
+        else {
+            let byteCount = Self.uniformFloatCount(of: effect) * 4
+            guard let buffer = shared.device.makeBuffer(length: byteCount, options: .storageModeShared) else { throw Failure.buffer }
+            uniforms = buffer
+        }
         device = shared.device
         writeUniforms()
     }
@@ -897,7 +990,11 @@ final class PaperEffectMetalRenderer {
             encoder.setRenderPipelineState(pipeline)
             encoder.setFragmentTexture(primaryTexture, index: 0)
             encoder.setFragmentTexture(secondaryTexture, index: 1)
-            encoder.setFragmentBuffer(uniforms, offset: 0, index: 0)
+            if effect == .inkwash {
+                // 编码器复制本帧的定长笔迹，避免下一帧改写 GPU 仍在读取的共享缓冲。
+                var ink = inkUniforms()
+                encoder.setFragmentBytes(&ink, length: MemoryLayout.size(ofValue: ink), index: 0)
+            } else { encoder.setFragmentBuffer(uniforms, offset: 0, index: 0) }
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         }
         encoder.endEncoding()
@@ -1081,18 +1178,59 @@ final class PaperEffectMetalRenderer {
         }
     }
 
+    /// 翻页轴长、来页边长和纸纹缩放均来自同一次快照，不受 drawable 像素倍率影响。
+    fileprivate var inkLength: CGFloat { CGFloat(radiusBase) }
+    private var inkBreadth: CGFloat { CGFloat(axis == .horizontal ? viewport.y : viewport.x) }
+    var inkScale: CGFloat { min(1.5, max(0.65, min(inkLength, inkBreadth) / 390)) } // 拖动起笔与 GPU 共用同一纸纹尺度。
+
+    /// - Parameters: progress: 半径进度；center: 松手时冻结的圆心，未传则使用来页边中点。
+    /// - Returns: 末帧覆盖最远角，并为纸纹偏移和换字带留出 40 个纸纹单位。
+    func inkPose(progress: CGFloat, center: CGFloat? = nil) -> InkWashFront {
+        let center = center ?? inkBreadth / 2 // 点击和单轴输入不虚构滑动方向。
+        let reach = hypot(inkLength, max(center, inkBreadth - center)) + 40 * inkScale // 退墨沿同一个圆返回。
+        return InkWashFront(center: center, radius: reach * progress)
+    }
+
+    /// 返回与 InkWashUniforms 对齐的本帧参数。段长和包围盒每帧只算一次，不在每个像素上重复求解。
+    private func inkUniforms() -> SIMD32<Float> {
+        let front = inkFront ?? inkPose(progress: CGFloat(shaderProgress)) // 离屏与挂窗共用几何。
+        let phase = front.radius / inkPose(progress: 1, center: front.center).radius // 首尾淡入淡出。
+        var ink = SIMD32<Float>(repeating: 0) // 0...7 为圆参数，8...11 为笔迹包围盒。
+        ink.lowHalf.lowHalf = SIMD8(viewport.x, viewport.y, shaderDirection, axis == .vertical ? 1 : 0,
+                                    Float(phase), Float(front.radius), Float(front.center), Float(inkScale))
+        let path = front.drawingTrail // 只对显示路径圆角化，仍在着色器的六段上限内。
+        ink[8] = Float(path.count)
+        ink[10] = Float(front.center)
+        ink[11] = Float(front.center)
+        var last = CGPoint(x: 0, y: front.center) // 第一段从纸边开始。
+        var total: Float = 0 // 沿折线而非首尾直线计算收尖速度。
+        for (index, point) in path.enumerated() {
+            ink[9] = max(ink[9], Float(point.x))
+            ink[10] = min(ink[10], Float(point.y))
+            ink[11] = max(ink[11], Float(point.y))
+            ink[12 + index * 2] = Float(point.x)
+            ink[13 + index * 2] = Float(point.y)
+            ink[24 + index] = Float(hypot(point.x - last.x, point.y - last.y))
+            total += ink[24 + index]
+            last = point
+        }
+        if total > 0 {
+            let taper = min(Float(InkWashFront.maximumTaper), max(0, Float(front.radius - front.expansion - InkWashFront.tipRadius * inkScale) / total)) // 与追手共用收尖上限，松手后整笔等量外扩。
+            ink[30] = taper
+            ink[31] = taper / sqrt(1 - taper * taper) // 整笔共用切点偏移比例，避免逐像素求解。
+        }
+        return ink
+    }
+
     /// 无参数；按当前状态重写 uniform 缓冲。无返回值。
     private func writeUniforms() {
+        guard let uniforms else { return }
         var floats: [Float] = [
             viewport.x, viewport.y, shaderProgress, shaderDirection,
             origin.x, origin.y, axis == .vertical ? 1 : 0, Float(CACurrentMediaTime()),
         ]
         if effect == .burn {
             floats += [ignition3.x, ignition3.y, ignition3Bias, pageRadius()]
-        } else if effect == .inkwash {
-            // 墨锋始终包含手指：离开按下点的距离作为半径下限（着色器内取 max）。
-            let travel = Float(hypot(Double(origin.x - initialOrigin.x), Double(origin.y - initialOrigin.y)))
-            floats += [travel, 0]
         } else {
             floats += staticUniformTail
         }
@@ -1101,7 +1239,7 @@ final class PaperEffectMetalRenderer {
             let byteCount = min(uniforms.length, source.count * 4)
             uniforms.contents().copyMemory(from: base, byteCount: byteCount)
         }
-        if effect == .shatter {
+        if let shardVertexBuffer {
             Self.fillShardVertices(into: shardVertexBuffer, seeds: shardSeeds,
                                    viewport: viewport, progress: shaderProgress, origin: origin)
         }
@@ -1125,7 +1263,7 @@ public enum PaperEffectMetalWarmup {
     /// 无参数；编译共享着色库与全部效果管线。无返回值。
     public static func warmUp() {
         guard case .success(let context) = PaperEffectMetalContext.shared else { return }
-        for effect in [PageTurnEffect.burn, .glitch, .fold, .shatter, .inkwash, .icecrack, .wave] {
+        for effect in [PageTurnEffect.burn, .glitch, .fold, .shatter, .inkwash, .icecrack, .wave, .duo] {
             _ = try? context.pipeline(fragment: effect.metalFragmentName)
         }
         _ = try? context.shardPipelines()
@@ -1140,10 +1278,27 @@ final class PaperEffectMetalView: UIView {
     private let renderer: PaperEffectMetalRenderer
     private let clock = ReaderDisplayLink()
     private(set) var submittedFrameCount = 0
+    /// 只缓存成功提交的水墨状态；取不到 drawable 时保留下一帧重试机会。
+    private var lastInkFrame: (front: InkWashFront, size: CGSize)?
+    /// 仅拖动时有值。目标和已提交笔迹分开，避免松手时跳到还没画出来的位置。
+    var inkContact: InkWashFront?
+    private(set) var inkTarget: InkWashFront? // 本帧要绘制的水墨姿态，包含点击、取消和收尾。
+    private var inkReleaseStart: InkWashFront? // 松手冻结整笔，收尾期间不再读取手势目标。
+    var submittedInkFront: InkWashFront? { lastInkFrame?.front } // 未提交时视为静态原页。
+    /// 每次切换采集时重置基线，旧回执不计入后一次采集。
+    private var collectionID = UUID()
+    private var collectionStart = 0
+    /// 原生呈现总数独立于时间戳样本上限。
+    private(set) var presentedFrameCount = 0
+    /// 当前采集期间成功提交的帧数。
+    var diagnosticSubmissionCount: Int { collectsPresentationMetrics ? submittedFrameCount - collectionStart : 0 }
     /// 开启后逐帧记录 drawable 的呈现时间（上限 512 帧），供诊断浮层统计 GPU 呈现。
     var collectsPresentationMetrics = false {
         didSet {
             guard oldValue != collectsPresentationMetrics else { return }
+            collectionID = UUID()
+            collectionStart = submittedFrameCount
+            presentedFrameCount = 0
             presentedTimes.removeAll(keepingCapacity: true)
         }
     }
@@ -1154,7 +1309,7 @@ final class PaperEffectMetalView: UIView {
     private(set) var lastBookOrigin: SIMD2<Float>?
     private var bookInitialFramePending = false
     var onFirstBookFrame: (() -> Void)?
-    private var onBookDragReachedTarget: (() -> Void)?
+    private var onDragReachedTarget: (() -> Void)? // 排队的立体纸页或水墨到达保存姿态后再松手。
     private static let bookDragArrivalTolerance: CGFloat = 0.006
     private var bookEndpointSequence = 0
     private var pendingBookEndpoint: (sequence: Int, remaining: Int)?
@@ -1217,21 +1372,41 @@ final class PaperEffectMetalView: UIView {
 
     /// - Parameters: progress: 逻辑进度；origin: 可选的新触点原点。无返回值；下一帧绘制生效。
     func setProgress(_ progress: CGFloat, origin: CGPoint? = nil, followsTouch: Bool = false) {
+        if renderer.effect == .inkwash {
+            if let start = inkReleaseStart {
+                let reach = renderer.inkPose(progress: 1, center: start.center).radius + start.pickupLag // 快甩补画也受时钟约束。
+                inkTarget = start.released(at: reach * progress)
+            } else { inkTarget = inkContact ?? renderer.inkPose(progress: progress) }
+        }
         if renderer.followsBookTurnMotion, followsTouch, window != nil {
             renderer.update(progress: bookProgress, origin: origin)
             bookDragTarget = (progress, renderer.bookEdgeLimit?.grip ?? 0.5)
         } else {
             bookDragTarget = nil
             bookProgress = progress
-            onBookDragReachedTarget = nil
+            if inkContact == nil { onDragReachedTarget = nil }
             renderer.update(progress: progress, origin: origin)
         }
         clock.start(maximumFramesPerSecond: window?.screen.maximumFramesPerSecond)
     }
 
+    /// - Parameter live: 真实时钟只承接成功提交的笔迹，离屏手动驱动承接指定姿态。
+    /// - Returns: 视觉起始进度和以主轴长为单位的完整行程，均不参与判页。
+    func beginInkRelease(live: Bool) -> (progress: CGFloat, fullTravel: CGFloat) {
+        let shown = live ? submittedInkFront : inkTarget // 还没有上屏时从零半径起步。
+        var start = shown.flatMap { $0.radius > 0 ? $0 : nil } ?? renderer.inkPose(progress: 0, center: inkTarget?.center) // 干纸沿本笔起点起甩。
+        if start.radius == 0, let inkContact { start = inkContact.startingOnDryPaper() }
+        let reach = renderer.inkPose(progress: 1, center: start.center).radius + start.pickupLag // 走到最远角的总行程。
+        inkReleaseStart = start
+        inkContact = nil
+        inkTarget = start.released(at: start.radius)
+        return (start.radius / reach, reach / renderer.inkLength)
+    }
+
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window == nil { clock.stop() }
+        lastInkFrame = nil
+        if window == nil || !active { clock.stop() }
         else { clock.start(maximumFramesPerSecond: window?.screen.maximumFramesPerSecond) }
     }
 
@@ -1242,7 +1417,12 @@ final class PaperEffectMetalView: UIView {
             guard let metal = panel.layer as? CAMetalLayer else { return }
             let size = CGSize(width: max(1, (panel.bounds.width * scale).rounded()),
                               height: max(1, (panel.bounds.height * scale).rounded()))
-            if metal.drawableSize != size { metal.drawableSize = size }
+            if metal.drawableSize != size {
+                metal.drawableSize = size
+                if active, renderer.effect == .inkwash, let window {
+                    clock.start(maximumFramesPerSecond: window.screen.maximumFramesPerSecond)
+                }
+            }
         }
         sizeDrawable(self)
         if let bookLanding { sizeDrawable(bookLanding) }
@@ -1256,16 +1436,12 @@ final class PaperEffectMetalView: UIView {
                                  : FrameDrawables(primary: pickup, right: landing)
     }
 
-    /// 首末提交帧的时间跨度（秒）；呈现时间戳不可靠时用它换算 GPU 帧率。
-    private var firstSubmissionTime: TimeInterval?
-    private(set) var submissionSpan: TimeInterval = 0
-
     /// 清理时钟与状态；无参数及返回值。
     func invalidate() {
         active = false
         beforeRender = nil
         onFirstBookFrame = nil
-        onBookDragReachedTarget = nil
+        onDragReachedTarget = nil
         bookLanding?.removeFromSuperview()
         bookLanding = nil
         clock.stop()
@@ -1290,12 +1466,24 @@ final class PaperEffectMetalView: UIView {
             return
         }
         layoutIfNeeded()
+        if let inkTarget {
+            // 追到绝对触点后停表；收尾由同一时钟驱动，不叠加第二层追随。
+            let front = inkContact == nil ? inkTarget
+                : inkTarget.following(submittedInkFront, length: renderer.inkLength, elapsed: elapsed, scale: renderer.inkScale)
+            if let lastInkFrame, lastInkFrame == (front, metal.drawableSize) {
+                if beforeRender == nil, front == inkTarget { clock.stop() }
+                return
+            }
+            renderer.inkFront = front
+        }
         guard let frame = acquireFrame(from: metal) else { return }
         if collectsPresentationMetrics {
             #if !targetEnvironment(simulator)
+            let id = collectionID // 防止诊断关停再打开时接收旧帧回执。
             frame.primary.addPresentedHandler { [weak self] presented in
                 let timestamp = presented.presentedTime
                 DispatchQueue.main.async { [weak self] in
+                    guard self?.collectionID == id else { return }
                     self?.recordPresentedTime(timestamp)
                 }
             }
@@ -1308,17 +1496,18 @@ final class PaperEffectMetalView: UIView {
         if renderer.followsBookTurnMotion {
             renderer.update(progress: nextBookProgress, origin: CGPoint(x: CGFloat(nextOrigin.x), y: CGFloat(nextOrigin.y)))
         }
-        let endpointCompleted = trackBookEndpoint(nextBookProgress, in: frame)
+        let endpointCompleted = trackPageEndpoint(nextBookProgress, in: frame)
         guard renderer.render(into: frame.primary, rightDrawable: frame.right, onCompleted: endpointCompleted) else { return }
+        if let front = renderer.inkFront { lastInkFrame = (front, metal.drawableSize) }
         bookProgress = nextBookProgress
         noteSubmission(progress: nextBookProgress)
-        completeBookDragIfReady()
+        completeDragIfReady()
     }
 
     private func submitFirstBookFrame(_ frame: FrameDrawables, progress: CGFloat) {
         let origin = renderer.origin
         renderer.update(progress: progress)
-        let endpointCompleted = trackBookEndpoint(progress, in: frame)
+        let endpointCompleted = trackPageEndpoint(progress, in: frame)
         bookInitialFramePending = renderer.render(into: frame.primary, rightDrawable: frame.right, onScheduled: { [weak self] in
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
@@ -1341,34 +1530,38 @@ final class PaperEffectMetalView: UIView {
                 CATransaction.commit()
                 layer.presentsWithTransaction = false
                 (self.bookLanding?.layer as? CAMetalLayer)?.presentsWithTransaction = false
-                self.completeBookDragIfReady()
+                self.completeDragIfReady()
             }
         }, onCompleted: endpointCompleted)
         renderer.update(progress: bookProgress)
     }
 
-    private var bookDragReachedTarget: Bool {
+    /// 已提交而非仅请求了排队手势的最终姿态。
+    private var dragReachedTarget: Bool {
+        if let inkContact { return submittedInkFront == inkContact }
         guard let target = bookDragTarget, let shown = lastBookOrigin,
               let limit = renderer.bookEdgeLimit(at: shown), let progress = lastBookSubmission else { return false }
         return abs(target.progress - progress) <= Self.bookDragArrivalTolerance
             && abs(target.grip - limit.grip) <= Float(Self.bookDragArrivalTolerance)
     }
 
-    func waitForBookDragTarget(_ release: @escaping () -> Void) -> Bool {
-        guard bookDragTarget != nil, !bookDragReachedTarget else { return false }
-        onBookDragReachedTarget = release
+    /// - Parameter release: 到达触点后执行的收尾。返回是否需要等待后续提交。
+    func waitForDragTarget(_ release: @escaping () -> Void) -> Bool {
+        guard bookDragTarget != nil || inkContact != nil, !dragReachedTarget else { return false }
+        onDragReachedTarget = release
         return true
     }
 
-    private func completeBookDragIfReady() {
-        guard let release = onBookDragReachedTarget, bookDragReachedTarget else { return }
-        onBookDragReachedTarget = nil
+    /// 提交后至多触发一次已排队的松手，无参数和返回值。
+    private func completeDragIfReady() {
+        guard let release = onDragReachedTarget, dragReachedTarget else { return }
+        onDragReachedTarget = nil
         release()
     }
 
     /// 动画按提交帧推进。终帧另等呈现回执，模拟器使用 GPU 完成回执。
-    private func trackBookEndpoint(_ progress: CGFloat, in frame: FrameDrawables) -> (@Sendable () -> Void)? {
-        guard renderer.rendersBookSheetOnly, progress == 0 || progress == 1 else { return nil }
+    private func trackPageEndpoint(_ progress: CGFloat, in frame: FrameDrawables) -> (@Sendable () -> Void)? {
+        guard renderer.rendersBookSheetOnly || inkReleaseStart != nil, progress == 0 || progress == 1 else { return nil }
         bookEndpointSequence &+= 1
         let endpoint = bookEndpointSequence
         let acknowledge: @Sendable () -> Void = { [weak self] in
@@ -1396,15 +1589,13 @@ final class PaperEffectMetalView: UIView {
             lastBookOrigin = renderer.origin
         }
         submittedFrameCount += 1
-        let now = CACurrentMediaTime()
-        if let first = firstSubmissionTime { submissionSpan = now - first }
-        else { firstSubmissionTime = now }
     }
 
     /// - Parameter timestamp: drawable 的系统呈现时间。无返回值；采集开启且未达上限时追加。
     private func recordPresentedTime(_ timestamp: TimeInterval) {
-        guard active, collectsPresentationMetrics, presentedTimes.count < 512 else { return }
-        presentedTimes.append(timestamp)
+        guard active, collectsPresentationMetrics, timestamp.isFinite, timestamp > 0 else { return }
+        presentedFrameCount += 1
+        if presentedTimes.count < 512 { presentedTimes.append(timestamp) }
     }
 }
 #endif
