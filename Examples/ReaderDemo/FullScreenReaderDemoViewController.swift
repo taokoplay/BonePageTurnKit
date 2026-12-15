@@ -113,28 +113,48 @@ final class FullScreenReaderDemoViewController: UIViewController, UIGestureRecog
     override var prefersStatusBarHidden: Bool { true }
     override var prefersHomeIndicatorAutoHidden: Bool { !controlsVisible }
 
+    /// 试滑只在内存中切换效果；手动应用后才允许保存新配置和页号。
+    private var isPreviewingPaper = false
+
+    private func configurePaperPreview(arguments: [String]) {
+        if arguments.contains("--paper-book-turn") {
+            settings.effect = "bookTurn"
+            settings.axis = "horizontal"
+            settings.pageLayout = arguments.contains("--single") ? "single" : "spread"
+        } else if arguments.contains("--paper-arch") || arguments.contains("--paper-curl") {
+            settings.effect = arguments.contains("--paper-arch") ? "arch" : "curl"
+            settings.axis = arguments.contains("--vertical") ? "vertical" : "horizontal"
+            settings.pageLayout = arguments.contains("--spread") ? "spread" : "single"
+            settings.tapsEnabled = true
+        } else {
+            return
+        }
+        isPreviewingPaper = true
+        settings.content = "text"
+        settings.spine = "automatic"
+        settings.motion = "wholePage"
+        settings.zoomEnabled = false
+        settings.animated = true
+        settings.panEnabled = true
+        settings.tapTurns = true
+        settings.automaticMode = "manual"
+        // 只保留拱页原有的末页回翻起点，仿真和立体纸页沿用阅读位置。
+        if settings.effect == "arch" {
+            let factory = FullScreenDemoContentFactory(settings: settings, layoutVersion: layoutVersion)
+            savedIndex = max(0, factory.count - 1)
+        }
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
-        if !ProcessInfo.processInfo.arguments.contains("--reset-demo-settings"),
+        let arguments = ProcessInfo.processInfo.arguments
+        if !arguments.contains("--reset-demo-settings"),
            let data = UserDefaults.standard.data(forKey: settingsKey),
            let restored = try? JSONDecoder().decode(FullScreenDemoSettings.self, from: data),
            restored.validationMessage() == nil { settings = restored }
-        if ProcessInfo.processInfo.arguments.contains("--reset-demo-settings") { savedIndex = 0 }
+        if arguments.contains("--reset-demo-settings") { savedIndex = 0 }
         else { savedIndex = max(0, UserDefaults.standard.integer(forKey: sourceKey)) }
-        previewsBookTurn = ProcessInfo.processInfo.arguments.contains("--paper-book-turn")
-        if previewsBookTurn {
-            settings.effect = "bookTurn"
-            settings.content = "text"
-            settings.axis = "horizontal"
-            settings.pageLayout = ProcessInfo.processInfo.arguments.contains("--single") ? "single" : "spread"
-            settings.spine = "automatic"
-            settings.motion = "wholePage"
-            settings.zoomEnabled = false
-            settings.animated = true
-            settings.panEnabled = true
-            settings.tapTurns = true
-            settings.automaticMode = "manual"
-        }
+        configurePaperPreview(arguments: arguments)
         view.backgroundColor = FullScreenDemoContentFactory.paperColor
         view.accessibilityIdentifier = "fullscreen-demo"
         readerMount.frame = view.bounds; readerMount.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -429,15 +449,14 @@ final class FullScreenReaderDemoViewController: UIViewController, UIGestureRecog
         view.window?.overrideUserInterfaceStyle = style
         view.tintColor = .systemTeal
     }
-    private var previewsBookTurn = false
 
     func persistSettings() {
-        previewsBookTurn = false
+        isPreviewingPaper = false
         if let data = try? JSONEncoder().encode(settings) { UserDefaults.standard.set(data, forKey: settingsKey) }
         savePosition()
     }
     @objc func savePosition() {
-        guard !previewsBookTurn, let scene, scene.factory.units.indices.contains(scene.focusedUnit) else { return }
+        guard !isPreviewingPaper, let scene, scene.factory.units.indices.contains(scene.focusedUnit) else { return }
         UserDefaults.standard.set(scene.factory.units[scene.focusedUnit].sourceIndex, forKey: sourceKey)
     }
     @objc private func previewPosition() { pageLabel.text = "第 \(Int(positionSlider.value.rounded()) + 1) 个展示单元" }

@@ -17,20 +17,6 @@ final class AutomaticReadingUITests: XCTestCase {
         let attachment = XCTAttachment(screenshot: app.screenshot())
         attachment.name = name; attachment.lifetime = .keepAlways; add(attachment)
     }
-    func testStyledCoverPreviewCancelsToOriginalPage() {
-        let app = XCUIApplication(); app.launchArguments = ["--paged-modes", "--cover-style"]
-        app.launch(); defer { app.terminate() }
-        XCTAssertTrue(app.staticTexts["paged-status"].waitForExistence(timeout: 8))
-        let initial = app.staticTexts["paged-status"].label
-        app.buttons["paged-preview"].tap()
-        waitFor { app.staticTexts["paged-message"].label.contains("当前停在翻页中途") }
-        capture(app, name: "覆盖圆角阴影-半翻")
-        app.buttons["paged-cancel"].tap()
-        XCTAssertEqual(app.staticTexts["paged-status"].label, initial)
-        capture(app, name: "覆盖圆角阴影-取消恢复")
-        app.buttons["paged-next"].tap()
-        waitFor { app.staticTexts["paged-status"].label != initial }
-    }
     func testExternalTurnsUseCommandsAndNativeSwipeAndRespectPause() {
         let app = launch(); defer { app.terminate() }
         app.buttons["automatic-next"].tap()

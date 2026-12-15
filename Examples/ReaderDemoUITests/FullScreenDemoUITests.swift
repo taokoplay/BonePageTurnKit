@@ -148,6 +148,81 @@ final class FullScreenDemoUITests: XCTestCase {
             thenDragTo: canvas.coordinate(withNormalizedOffset: end), withVelocity: speed, thenHoldForDuration: hold)
     }
 
+    func testStyledCoverPreviewCancelsToOriginalPage() {
+        let app = launch(); defer { app.terminate() }
+        mode("cover", axis: "横向", app: app)
+        action("半翻预览 50%", button: "reader-debug", app: app)
+        wait { app.staticTexts["reader-notice"].label.contains("已停在半翻状态") }
+        capture(app, "覆盖圆角阴影-半翻")
+        action("取消当前翻页", button: "reader-debug", app: app)
+        let position = app.staticTexts["reader-position"]
+        XCTAssertEqual(position.value as? String, "0")
+        capture(app, "覆盖圆角阴影-取消恢复")
+        app.buttons["reader-next"].tap()
+        wait { position.value as? String == "1" }
+    }
+
+    func testCurlShortcutOpensFullScreenTextWithoutReplacingSavedReading() {
+        let app = launch()
+        defer { app.terminate() }
+        // 横向分区只看 x；避开首屏可选中文字，等到菜单真正出现再读取状态。
+        func showHorizontalMenu() {
+            let state = app.staticTexts["reader-state"]
+            let canvas = app.otherElements["fullscreen-reader-canvas"]
+            if !state.exists {
+                canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.85)).tap()
+            }
+            XCTAssertTrue(state.waitForExistence(timeout: 10))
+        }
+        showHorizontalMenu()
+        mode("arch", axis: "横向", app: app)
+        app.terminate()
+
+        app.launchArguments = ["--paper-curl"]
+        app.launch()
+        XCTAssertTrue(app.otherElements["fullscreen-reader-canvas"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.textViews["fullscreen-demo-body"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.segmentedControls["paged-effect"].exists)
+        XCTAssertFalse(app.otherElements["reader-spread"].exists)
+        showHorizontalMenu()
+        action("帧率诊断（翻页时观察）", button: "reader-debug", app: app)
+        let monitor = app.staticTexts["reader-frame-monitor"]
+        XCTAssertTrue(monitor.waitForExistence(timeout: 5))
+        if app.buttons["reader-hide-menu"].isHittable { app.buttons["reader-hide-menu"].tap() }
+        wait { !app.buttons["reader-settings-button"].isHittable }
+        curlTextDrag(app, from: CGVector(dx: 0.90, dy: 0.82), to: CGVector(dx: 0.20, dy: 0.58))
+        wait { monitor.label.contains("finished / completed") }
+        XCTAssertTrue(monitor.label.contains("curl next"), monitor.label)
+        showHorizontalMenu()
+        XCTAssertEqual(app.staticTexts["reader-state"].label, "横向仿真")
+        wait { (app.staticTexts["reader-position"].value as? String) == "1" }
+        capture(app, "仿真直达-全屏正文斜拖后")
+        app.terminate()
+
+        app.launchArguments = ["--fullscreen-reader"]
+        app.launch()
+        XCTAssertTrue(app.textViews["fullscreen-demo-body"].firstMatch.waitForExistence(timeout: 10))
+        showHorizontalMenu()
+        XCTAssertEqual(app.staticTexts["reader-state"].label, "横向拱页")
+        XCTAssertEqual(app.staticTexts["reader-position"].value as? String, "0")
+    }
+
+    func testPaperShortcutsShareVerticalSpreadReader() {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        for (argument, title) in [("--paper-arch", "纵向拱页"), ("--paper-curl", "纵向仿真")] {
+            app.launchArguments = [argument, "--vertical", "--spread", "--reset-demo-settings"]
+            app.launch()
+            defer { app.terminate() }
+            XCTAssertTrue(app.otherElements["reader-spread"].firstMatch.waitForExistence(timeout: 10))
+            XCTAssertTrue(app.textViews["fullscreen-demo-body"].firstMatch.waitForExistence(timeout: 10))
+            showMenu(app)
+            XCTAssertEqual(app.staticTexts["reader-state"].label, title)
+            capture(app, "全屏双页-\(title)")
+        }
+    }
+
     func testCurlTextHorizontalSwipeAndDirectionChangeMatrix() {
         let app = launch(); defer { app.terminate() }
         mode("curl", axis: "横向", app: app)

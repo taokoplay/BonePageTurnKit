@@ -96,6 +96,6 @@ ASan 库与测试模块带 sanitize=address 编译，测试进程实际注入 AS
 
 会话 scratch 证据：`page-turn-paged-full.log`／`.xcresult`、`page-turn-paged-asan.log`／`.xcresult` 及诊断目录、`page-turn-paged-core.log`、`page-turn-paged-strict-final.log`、`page-turn-paged-demo.log`。平移截图位于 `page-turn-slide-attachments/`，示例截图为 `page-turn-paged-demo.png`。证据文件不作为 SDK 发布资源。
 
-独立示例入口为 `ReaderDemo --paged-modes`，可选择平移／覆盖／无动画及方向，提供自动阅读操作，并模拟邻页延迟供给。无效组合显示错误并保持原配置，不静默降级。添加 `--auto-start` 可启动演示计时。
+在 [Reader Demo 全屏正文](FullScreenDemo.md)轻点中央，通过「翻页方式」选择平移／覆盖／无动画及方向，通过「自动」开启定时翻页。无效组合显示错误并保持原配置，不静默降级。
 
 本轮不包含仿真与拱页实现、真实 App 适配、生产字符／PDF 锚点转换或真机手感／性能承诺。

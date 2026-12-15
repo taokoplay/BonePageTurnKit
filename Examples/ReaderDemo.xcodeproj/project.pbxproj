@@ -14,7 +14,6 @@
 		A00000000000000000000005 /* AsyncRenderingFixture.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000015 /* AsyncRenderingFixture.swift */; };
 		A00000000000000000000006 /* SDKInteractionDemoViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000016 /* SDKInteractionDemoViewController.swift */; };
 		A00000000000000000000007 /* ContinuousFillingDemoViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000017 /* ContinuousFillingDemoViewController.swift */; };
-		A00000000000000000000008 /* PagedModesDemoViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000018 /* PagedModesDemoViewController.swift */; };
 		A00000000000000000000009 /* AdvancedReaderDemoViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000019 /* AdvancedReaderDemoViewController.swift */; };
 		A0000000000000000000000A /* DuoReaderDemoViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000001A /* DuoReaderDemoViewController.swift */; };
 		A0000000000000000000000B /* ReaderSurfaceDemoViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000001B /* ReaderSurfaceDemoViewController.swift */; };
@@ -53,7 +52,6 @@
 		A00000000000000000000015 /* AsyncRenderingFixture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = AsyncRenderingFixture.swift; path = ../../Tests/BonePageTurnKitTests/AsyncRenderingFixture.swift; sourceTree = "<group>"; };
 		A00000000000000000000016 /* SDKInteractionDemoViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SDKInteractionDemoViewController.swift; sourceTree = "<group>"; };
 		A00000000000000000000017 /* ContinuousFillingDemoViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContinuousFillingDemoViewController.swift; sourceTree = "<group>"; };
-		A00000000000000000000018 /* PagedModesDemoViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PagedModesDemoViewController.swift; sourceTree = "<group>"; };
 		A00000000000000000000019 /* AdvancedReaderDemoViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AdvancedReaderDemoViewController.swift; sourceTree = "<group>"; };
 		A0000000000000000000001A /* DuoReaderDemoViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DuoReaderDemoViewController.swift; sourceTree = "<group>"; };
 		A0000000000000000000001B /* ReaderSurfaceDemoViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderSurfaceDemoViewController.swift; sourceTree = "<group>"; };
@@ -113,7 +111,6 @@
 				A00000000000000000000015 /* AsyncRenderingFixture.swift */,
 				A00000000000000000000016 /* SDKInteractionDemoViewController.swift */,
 				A00000000000000000000017 /* ContinuousFillingDemoViewController.swift */,
-				A00000000000000000000018 /* PagedModesDemoViewController.swift */,
 				A00000000000000000000019 /* AdvancedReaderDemoViewController.swift */,
 				A0000000000000000000001A /* DuoReaderDemoViewController.swift */,
 				A0000000000000000000001B /* ReaderSurfaceDemoViewController.swift */,
@@ -256,7 +253,6 @@
 				A00000000000000000000005 /* AsyncRenderingFixture.swift in Sources */,
 				A00000000000000000000006 /* SDKInteractionDemoViewController.swift in Sources */,
 				A00000000000000000000007 /* ContinuousFillingDemoViewController.swift in Sources */,
-				A00000000000000000000008 /* PagedModesDemoViewController.swift in Sources */,
 				A00000000000000000000009 /* AdvancedReaderDemoViewController.swift in Sources */,
 				A0000000000000000000000A /* DuoReaderDemoViewController.swift in Sources */,
 				A0000000000000000000000B /* ReaderSurfaceDemoViewController.swift in Sources */,

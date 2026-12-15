@@ -35,8 +35,6 @@ final class DemoSceneDelegate: UIResponder, UIWindowSceneDelegate {
             window.rootViewController = DuoReaderNavigationController(rootViewController: DuoReaderDemoViewController())
         } else if ProcessInfo.processInfo.arguments.contains("--expanded-reader") {
             window.rootViewController = AdvancedReaderDemoViewController()
-        } else if ProcessInfo.processInfo.arguments.contains(where: { ["--paged-modes", "--paper-curl", "--paper-arch"].contains($0) }) {
-            window.rootViewController = PagedModesDemoViewController()
         } else if ProcessInfo.processInfo.arguments.contains("--filling") {
             window.rootViewController = ContinuousFillingDemoViewController()
         } else if ProcessInfo.processInfo.arguments.contains("--interactions") {

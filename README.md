@@ -30,7 +30,9 @@
 
 旧基础示例通过 `--legacy-reader` 打开，保留小说／漫画、完整内容／连载快照和模拟更新。小说按段落块计数，不冒充生产排版页；漫画按源页计数。`--comic --serial --last` 可直接查看漫画最新页，追加 `--continuous` 可检查连续书尾。
 
-启动参数 `--paged-modes` 可查看五种分页效果，追加 `--auto-start` 启动分页自动阅读。`--paper-curl`／`--paper-arch` 直接展示纸张效果，`--right-spine` 选择右书脊，`--paper-preview` 停在半翻状态；界面可执行当前页异步回填和取消。详见 [纸张曲面与原位替换](Docs/PaperAndPageReplacement.md) 及 [平移与分页自动阅读](Docs/SlideAndPagedAutomaticReading.md)。
+`--paper-curl`（仿真）与 `--paper-arch`（拱页）都直接进入全屏正文，默认横向单页，可追加 `--vertical` 或 `--spread`。普通启动时可轻点正文中央，在「翻页方式」中选择同一效果。
+
+全屏正文的「调试」菜单可半翻预览、异步回填和取消翻页；「自动」菜单可开启定时翻页。详见 [纸张曲面与原位替换](Docs/PaperAndPageReplacement.md) 及 [平移与分页自动阅读](Docs/SlideAndPagedAutomaticReading.md)。
 
 新增 `--expanded-reader` 打开双页和漫画扩展示例，可追加 `--spread --rtl --vertical --arch --slice-wide --slice-long --long-scroll --preview --auto-start` 等参数。界面包含单双页、两轴、LTR/RTL、切片策略、双击／捏合缩放和边缘交接。工程内 `ReaderDemoUITests` 使用真实触摸测试这些组合。
 
