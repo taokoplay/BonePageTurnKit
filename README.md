@@ -6,12 +6,12 @@
 
 ## 当前状态
 
-已实现无动画、横纵平移、横向覆盖、横纵仿真／拱页及纵向连续阅读，另提供系统卷页容器 `SystemCurlReaderViewController`（能力边界见 [系统仿真](Docs/SystemCurl.md)），并提供真实双页／中央书脊、显式 LTR／RTL、漫画切片、通用缩放与分页边缘交接、当前页原位替换、分页／连续自动阅读和补屏管理。Swift tools 5.9，无第三方依赖；未接入 ParsingBook 宿主。
+已实现无动画、横纵平移、单页横纵覆盖、横纵仿真／拱页及纵向连续阅读，另提供系统卷页容器 `SystemCurlReaderViewController`（能力边界见 [系统仿真](Docs/SystemCurl.md)），并提供真实双页／中央书脊、显式 LTR／RTL、漫画切片、通用缩放与分页边缘交接、当前页原位替换、分页／连续自动阅读和补屏管理。Swift tools 5.9，无第三方依赖；未接入 ParsingBook 宿主。
 
 | 展示方式 | 水平 | 垂直 |
 | --- | --- | --- |
 | 无动画 `none` | 已实现 | 已实现 |
-| 覆盖 `cover` | 已实现 | 明确拒绝 |
+| 覆盖 `cover` | 单页／双页 | 仅单页 |
 | 平移 `slide` | 已实现 | 已实现 |
 | 仿真 `curl`／拱页 `arch` | 已实现单页／中央双页 | 已实现单页／中央双页 |
 | Duo 玻璃折页 `duo` | 单页／整组双页 | 单页／整组双页 |
@@ -97,6 +97,8 @@ try paged.turn(.next)
 ## 正文、页眉页脚和背景
 
 `ReaderSurfaceViewController` 是可选的阅读页面外壳，支持“只动正文”“正文和页眉页脚移动”“整页连背景移动”三档。连续模式固定为只滚正文。宿主仍提供真实正文控制器和业务装饰视图，背景可以使用图片并始终覆盖外壳全幅。
+
+**未发布变更**：单页仿真、覆盖、平移和无动画均可选择横向或纵向，以及固定页眉页脚或整页翻动，共 16 种组合。`ReaderSurfaceViewController.supportedMotions(for:)` 与 `showPaged(page:configuration:motion:)` 使用同一套规则。固定装饰在 `didCommit` 回调前更新。详见[单页组合表与接入示例](Docs/ReaderSurface.md)。这些新增能力不在 `v0.1.0` 中。
 
 `layout` 和 `onLayoutChange` 输出同一坐标系中的 `bodyFrame/headerFrame/footerFrame/backgroundFrame/rendererFrame`，可直接取得 origin、size 或用 bodyFrame.size 排版；关闭的页眉页脚槽位为 nil。`layout(in:)` 转换为宿主坐标，`currentPageFrames(in:)` 查询平移／覆盖时的当前页平面位置；纸张曲面过渡期间返回 nil，不把隐藏原页矩形冒充实际曲面。改变装饰高度时统一重算正文，并使旧排版回填失效。
 
@@ -257,6 +259,6 @@ ParsingBook 阅读展示层仍需真实宿主适配与兼容验收。SDK 已补�
 
 ## 后续边界
 
-本轮已补双页、中央书脊、纵向纸张、漫画 RTL／切片与分页缩放交接。未开放组合仍有纵向覆盖和水平连续滚动。生产字符／PDF 语义位置、选区业务、连续容器的复杂嵌套缩放、真机帧率、长篇大图压力及独立泄漏验收仍需宿主专项验证。解析、排版、解码缓存和持久化继续由内容侧或宿主负责。
+纵向双页覆盖和水平连续滚动尚未开放。生产字符／PDF 语义位置、选区业务、连续容器的复杂嵌套缩放、真机帧率、长篇大图压力及独立泄漏验收仍需宿主专项验证。解析、排版、解码缓存和持久化继续由内容侧或宿主负责。
 
 设计约定：[连续滚动兼容](Docs/ContinuousScrollCompatibility.md) · [配置模型](Docs/ConfigurationModel.md)。前期抽离分析、开源架构研究及独立阶段验收报告作为本地资料保留，不随源码提交。

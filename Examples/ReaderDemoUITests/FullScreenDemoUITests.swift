@@ -570,14 +570,17 @@ final class FullScreenDemoUITests: XCTestCase {
     func testAllSupportedTypeDirectionPairsTurnAndKeepFullScreen() {
         let app = launch(); defer { app.terminate() }
         let canvas = app.otherElements["fullscreen-reader-canvas"], initial = canvas.frame
-        for (type, axis) in [("none", "横向"), ("none", "纵向"), ("slide", "横向"), ("slide", "纵向"), ("cover", "横向"), ("curl", "横向"), ("curl", "纵向"), ("arch", "横向"), ("arch", "纵向"), ("continuous", "纵向")] {
+        for (type, axis) in [("none", "横向"), ("none", "纵向"), ("slide", "横向"), ("slide", "纵向"), ("cover", "横向"), ("cover", "纵向"), ("curl", "横向"), ("curl", "纵向"), ("arch", "横向"), ("arch", "纵向"), ("continuous", "纵向")] {
             mode(type, axis: axis, app: app)
-            wait { !app.buttons["reader-settings-button"].isHittable }
+            wait { !app.staticTexts["reader-state"].exists }
             XCTAssertEqual(canvas.frame, initial)
-            showMenu(app)
-            let before = app.staticTexts["reader-position"].label
+            let point = axis == "横向" ? CGVector(dx: 0.5, dy: 0.85) : CGVector(dx: 0.03, dy: 0.5)
+            canvas.coordinate(withNormalizedOffset: point).tap()
+            let position = app.staticTexts["reader-position"]
+            XCTAssertTrue(position.waitForExistence(timeout: 8))
+            guard let value = position.value as? String, let before = Int(value) else { return XCTFail("无法读取当前页") }
             app.buttons["reader-next"].tap()
-            wait { app.staticTexts["reader-position"].label != before }
+            wait { (position.value as? String).flatMap(Int.init).map { $0 > before } == true }
             if app.staticTexts["reader-notice"].exists { XCTAssertFalse(app.staticTexts["reader-notice"].label.contains("无法应用")) }
         }
         app.buttons["reader-hide-menu"].tap()
@@ -687,9 +690,15 @@ final class FullScreenDemoUITests: XCTestCase {
         let directions = app.segmentedControls["mode-direction"]
         directions.buttons["纵向"].tap()
         cover.tap()
+        XCTAssertTrue(directions.buttons["纵向"].isSelected)
+        XCTAssertTrue(directions.buttons["横向"].isEnabled)
+        let motions = app.segmentedControls["mode-motion"]
+        XCTAssertTrue(motions.buttons["固定页眉页脚"].isEnabled)
+        XCTAssertFalse(motions.buttons["仅固定背景"].isEnabled)
+        app.buttons["mode-type-bookTurn"].tap()
         XCTAssertTrue(directions.buttons["横向"].isSelected)
         XCTAssertFalse(directions.buttons["纵向"].isEnabled)
-        XCTAssertTrue(app.staticTexts["mode-hint"].label.contains("仅支持横向"))
+        XCTAssertTrue(motions.buttons["整页翻动"].isSelected)
         app.buttons["mode-type-continuous"].tap()
         XCTAssertTrue(directions.buttons["纵向"].isSelected)
         XCTAssertFalse(directions.buttons["横向"].isEnabled)
@@ -714,10 +723,101 @@ final class FullScreenDemoUITests: XCTestCase {
         app.buttons["mode-cancel"].tap()
     }
 
+    #if targetEnvironment(simulator)
+    func testFixedVerticalNativeSwipesAndTextSelection() {
+        let app = launch(); defer { app.terminate() }
+        let header = app.staticTexts["reader-header"], footer = app.staticTexts["reader-footer"]
+        let canvas = app.otherElements["fullscreen-reader-canvas"]
+        XCTAssertTrue(header.waitForExistence(timeout: 10))
+        header.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        for type in ["cover", "curl"] {
+            XCTAssertTrue(app.staticTexts["reader-state"].waitForExistence(timeout: 8))
+            modePicker(app)
+            app.buttons["mode-type-\(type)"].tap()
+            app.segmentedControls["mode-direction"].buttons["纵向"].tap()
+            app.segmentedControls["mode-motion"].buttons["固定页眉页脚"].tap()
+            app.buttons["mode-apply"].tap()
+            wait { !app.scrollViews["reader-mode-picker"].exists && !app.staticTexts["reader-state"].exists }
+            XCTAssertTrue(footer.label.hasPrefix("1 /"))
+            let frame = footer.frame
+            let top = CGVector(dx: 0.58, dy: 0.25), bottom = CGVector(dx: 0.58, dy: 0.76)
+            curlTextDrag(app, from: bottom, to: top)
+            wait { footer.label.hasPrefix("2 /") }
+            XCTAssertEqual(footer.frame, frame)
+            curlTextDrag(app, from: top, to: bottom)
+            wait { footer.label.hasPrefix("1 /") }
+            XCTAssertEqual(footer.frame, frame)
+            if type == "cover" { canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.5)).tap() }
+        }
+        let body = app.textViews["fullscreen-demo-body"]
+        XCTAssertTrue(body.waitForExistence(timeout: 5))
+        body.coordinate(withNormalizedOffset: CGVector(dx: 0.24, dy: 0.04)).press(forDuration: 1.0)
+        XCTAssertTrue(app.menuItems.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(footer.label.hasPrefix("1 /"))
+    }
+    #endif
+
+    /// 只在隔离的测试安装上运行，保留已保存的位置，不要求从首页开始。
+    func testFixedChromeHalfTurnsOnBothAxes() {
+        #if targetEnvironment(simulator)
+        let app = launch()
+        #else
+        let app = launch(reset: false)
+        #endif
+        defer { app.terminate() }
+        let position = app.staticTexts["reader-position"]
+        let header = app.staticTexts["reader-header"], footer = app.staticTexts["reader-footer"]
+        XCTAssertTrue(app.textViews["fullscreen-demo-body"].waitForExistence(timeout: 15))
+        XCTAssertTrue(header.waitForExistence(timeout: 5))
+        let headerFrame = header.frame
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: headerFrame.midX, dy: headerFrame.midY)).tap()
+        XCTAssertTrue(app.staticTexts["reader-state"].waitForExistence(timeout: 8))
+        let initial = position.value as? String
+        XCTAssertNotNil(initial)
+        for (type, name) in [("cover", "覆盖"), ("curl", "仿真")] {
+            for axis in ["横向", "纵向"] {
+                modePicker(app)
+                app.buttons["mode-type-\(type)"].tap()
+                app.segmentedControls["mode-direction"].buttons[axis].tap()
+                let fixed = app.segmentedControls["mode-motion"].buttons["固定页眉页脚"]
+                XCTAssertTrue(fixed.isEnabled)
+                fixed.tap()
+                app.buttons["mode-apply"].tap()
+                wait { !app.scrollViews["reader-mode-picker"].exists }
+                let edge = axis == "横向" ? CGVector(dx: 0.5, dy: 0.1) : CGVector(dx: 0.02, dy: 0.5)
+                app.otherElements["fullscreen-reader-canvas"].coordinate(withNormalizedOffset: edge).tap()
+                XCTAssertTrue(app.staticTexts["reader-state"].waitForExistence(timeout: 8))
+                XCTAssertEqual(app.staticTexts["reader-state"].label, axis + name)
+                XCTAssertEqual(position.value as? String, initial)
+                XCTAssertTrue(header.exists && footer.exists)
+                let top = header.frame, bottom = footer.frame, page = footer.label
+                action("半翻预览 50%", button: "reader-debug", app: app)
+                wait { app.staticTexts["reader-notice"].label.contains("已停在半翻状态") }
+                XCTAssertEqual(header.frame, top)
+                XCTAssertEqual(footer.frame, bottom)
+                XCTAssertEqual(footer.label, page)
+                app.buttons["reader-hide-menu"].tap()
+                wait { !app.staticTexts["reader-state"].exists }
+                XCTAssertEqual(header.frame, top)
+                XCTAssertEqual(footer.frame, bottom)
+                capture(app, "固定-\(axis)\(name)-半翻")
+                app.otherElements["fullscreen-reader-canvas"].coordinate(withNormalizedOffset: edge).tap()
+                XCTAssertTrue(app.staticTexts["reader-state"].waitForExistence(timeout: 8))
+                action("取消当前翻页", button: "reader-debug", app: app)
+                XCTAssertEqual(position.value as? String, initial)
+                XCTAssertEqual(footer.label, page)
+            }
+        }
+        app.buttons["reader-next"].tap()
+        wait { position.value as? String != initial }
+        app.buttons["reader-previous"].tap()
+        wait { position.value as? String == initial }
+    }
+
     func testInvalidConfigurationKeepsDraftAndValidSpreadRTLApplies() {
         let app = launch(); defer { app.terminate() }
         settings(app)
-        choose("effect", "cover", app: app); choose("axis", "vertical", app: app)
+        choose("effect", "bookTurn", app: app); choose("axis", "vertical", app: app)
         app.buttons["settings-apply"].tap()
         XCTAssertTrue(app.alerts["无法应用设置"].waitForExistence(timeout: 3))
         app.alerts.buttons["确定"].tap()

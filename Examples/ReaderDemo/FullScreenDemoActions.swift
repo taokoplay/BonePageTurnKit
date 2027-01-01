@@ -303,7 +303,7 @@ private final class FullScreenDemoDiagnosticsController: UIViewController {
 
 // MARK: - 翻页类型与方向
 
-/// 原生双维度选择面板；类型采用网格，方向独立选择，应用前不改动当前阅读器。
+/// 类型、方向与页面运动范围分别选择，应用前不改动当前阅读器。
 @MainActor
 private final class FullScreenDemoModePickerController: UIViewController {
     private enum PageType: String, CaseIterable {
@@ -347,16 +347,9 @@ private final class FullScreenDemoModePickerController: UIViewController {
             case .continuous: return "scroll"
             }
         }
-        var fixedAxis: String? {
-            switch self {
-            case .cover, .bookTurn: return "horizontal"
-            case .continuous: return "vertical"
-            default: return nil
-            }
-        }
         var hint: String {
             switch self {
-            case .cover: return "覆盖仅支持横向，页面整体移动。"
+            case .cover: return "单页支持横向和纵向覆盖。双页与自适应仅支持横向。"
             case .burn: return "火焰烧穿：多点火孔烧穿旧页并直露相邻页。"
             case .glitch: return "电视故障：横条错位与扫描雪花逐段交接；上一页播放整段镜像动画。"
             case .fold: return "折纸翻页：四道折面收拢，折线明暗交替；反向播放整体镜像。"
@@ -366,9 +359,10 @@ private final class FullScreenDemoModePickerController: UIViewController {
             case .wave: return "浪潮：浪锋沿翻页方向整幅推进，浪头白沫翻滚，水面下显露下一页。"
             case .duo: return "当前页绕书脊抬起，露出下一页。回翻时沿同一转轴铺回。"
             case .bookTurn: return "横滑平翻，斜滑时纸页随轨迹倾斜，双页显示实际背面。"
-            case .curl, .arch: return "支持两个方向，页面整体移动。"
+            case .curl: return "单页可固定页眉页脚，也可整页卷动。"
+            case .arch: return "支持两个方向，页面整体移动。"
             case .continuous: return "连续滚动仅支持纵向，使用单页正文滚动并关闭图片缩放。"
-            case .none, .slide: return "支持两个方向；“仅正文运动”等选项可在阅读设置中调整。"
+            case .none, .slide: return "单页支持三种运动范围。"
             }
         }
     }
@@ -378,6 +372,9 @@ private final class FullScreenDemoModePickerController: UIViewController {
     private var selectedType: PageType
     private var selectedAxis: String
     private let directionControl = UISegmentedControl(items: ["横向", "纵向"])
+    private let motionControl = UISegmentedControl(items: ["固定页眉页脚", "仅固定背景", "整页翻动"])
+    private let motionKeys = ["contentOnly", "contentAndChrome", "wholePage"]
+    private var preferredMotion: String
     private let hintLabel = UILabel()
     private var typeButtons: [UIButton] = []
     /// 面板内直接切换的手感开关，与应用按钮一起提交。
@@ -387,6 +384,7 @@ private final class FullScreenDemoModePickerController: UIViewController {
 
     /// - Parameters: settings: 当前已验证配置；onApply: 安装选择，失败返回原因并保留面板。
     init(settings: FullScreenDemoSettings, onApply: @escaping (FullScreenDemoSettings) -> String?) {
+        preferredMotion = settings.motion
         guard let type = PageType(rawValue: settings.effect) else {
             preconditionFailure("翻页面板需要已验证的类型")
         }
@@ -433,6 +431,9 @@ private final class FullScreenDemoModePickerController: UIViewController {
         directionControl.accessibilityIdentifier = "mode-direction"
         directionControl.addTarget(self, action: #selector(selectDirection), for: .valueChanged)
         directionControl.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        motionControl.accessibilityIdentifier = "mode-motion"
+        motionControl.addTarget(self, action: #selector(selectMotion), for: .valueChanged)
+        motionControl.heightAnchor.constraint(equalToConstant: 44).isActive = true
         hintLabel.font = .preferredFont(forTextStyle: .footnote)
         hintLabel.adjustsFontForContentSizeCategory = true
         hintLabel.textColor = .secondaryLabel; hintLabel.numberOfLines = 0
@@ -453,6 +454,7 @@ private final class FullScreenDemoModePickerController: UIViewController {
         allSettings.addTarget(self, action: #selector(openAllSettings), for: .touchUpInside)
         allSettings.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
         let content = UIStackView(arrangedSubviews: [section("类型", content: grid), section("方向", content: directionControl),
+                                                     section("运动范围", content: motionControl),
                                                      section("手感", content: toggles), hintLabel, allSettings])
         content.axis = .vertical; content.spacing = 16; content.translatesAutoresizingMaskIntoConstraints = false
         scroll.addSubview(content)
@@ -508,13 +510,30 @@ private final class FullScreenDemoModePickerController: UIViewController {
     @objc private func selectType(_ sender: UIButton) {
         guard PageType.allCases.indices.contains(sender.tag) else { return }
         selectedType = PageType.allCases[sender.tag]
-        if let axis = selectedType.fixedAxis { selectedAxis = axis }
         updateChoices()
     }
 
     /// 接收原生方向选择；无参数及返回值。
     @objc private func selectDirection() {
         selectedAxis = directionControl.selectedSegmentIndex == 0 ? "horizontal" : "vertical"
+        updateChoices()
+    }
+
+    @objc private func selectMotion() {
+        let index = motionControl.selectedSegmentIndex
+        if motionKeys.indices.contains(index) { preferredMotion = motionKeys[index] }
+    }
+
+    /// 只按候选类型和布局询问能力，书脊与具体选项在应用时完整校验。
+    private func motions(for axis: PageTurnAxis) -> [ReaderSurfaceMotion] {
+        if selectedType == .continuous { return axis == .vertical ? [.contentOnly] : [] }
+        var value = original
+        value.effect = selectedType.rawValue
+        let presentation = PageTurnPresentation.paged(effect: value.sdkEffect, axis: axis)
+        let configuration = PageTurnConfiguration(presentation: presentation)
+        guard let single = try? ReaderSurfaceViewController.supportedMotions(for: configuration) else { return [] }
+        if value.pageLayout == "single" { return single }
+        return PageTurnConfiguration.supportedSpines(for: presentation, layout: .spread).isEmpty ? [] : [.wholePage]
     }
 
     /// 更新选中态及不支持的方向；无参数及返回值。
@@ -537,8 +556,22 @@ private final class FullScreenDemoModePickerController: UIViewController {
             configuration.background.strokeWidth = 1
             button.configuration = configuration; button.isSelected = selected
         }
-        directionControl.setEnabled(selectedType.fixedAxis != "vertical", forSegmentAt: 0)
-        directionControl.setEnabled(selectedType.fixedAxis != "horizontal", forSegmentAt: 1)
+        let horizontal = motions(for: .horizontal), vertical = motions(for: .vertical)
+        directionControl.setEnabled(!horizontal.isEmpty, forSegmentAt: 0)
+        directionControl.setEnabled(!vertical.isEmpty, forSegmentAt: 1)
+        if horizontal.isEmpty { selectedAxis = "vertical" }
+        if vertical.isEmpty { selectedAxis = "horizontal" }
+        let allowed = selectedAxis == "horizontal" ? horizontal : vertical
+        for (index, key) in motionKeys.enumerated() {
+            var value = original
+            value.motion = key
+            motionControl.setEnabled(allowed.contains(value.sdkMotion), forSegmentAt: index)
+        }
+        if let index = motionKeys.firstIndex(of: preferredMotion), motionControl.isEnabledForSegment(at: index) {
+            motionControl.selectedSegmentIndex = index
+        } else {
+            motionControl.selectedSegmentIndex = allowed.contains(.wholePage) ? 2 : 0
+        }
         directionControl.selectedSegmentIndex = selectedAxis == "horizontal" ? 0 : 1
         hintLabel.text = selectedType.hint + (original.automaticMode == "manual" ? "" : "\n应用后切换为手动阅读。")
     }
@@ -550,13 +583,12 @@ private final class FullScreenDemoModePickerController: UIViewController {
         next.animated = animatedSwitch.isOn
         next.tapTurns = tapTurnsSwitch.isOn
         next.panEnabled = panSwitch.isOn
+        next.motion = motionKeys[motionControl.selectedSegmentIndex]
         switch selectedType {
-        case .none, .slide: next.spine = "automatic"
-        case .cover: next.spine = "automatic"; next.motion = "wholePage"
-        case .curl, .arch, .burn, .glitch, .fold, .shatter, .inkwash, .icecrack, .wave: next.motion = "wholePage"
-        case .duo, .bookTurn: next.spine = "automatic"; next.motion = "wholePage"
+        case .none, .slide, .cover, .duo, .bookTurn: next.spine = "automatic"
+        case .curl, .arch, .burn, .glitch, .fold, .shatter, .inkwash, .icecrack, .wave: break
         case .continuous:
-            next.pageLayout = "single"; next.spine = "automatic"; next.motion = "contentOnly"; next.zoomEnabled = false
+            next.pageLayout = "single"; next.spine = "automatic"; next.zoomEnabled = false
         }
         return next
     }

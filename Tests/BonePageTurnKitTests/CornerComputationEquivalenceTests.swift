@@ -66,7 +66,7 @@ final class CornerComputationEquivalenceTests: XCTestCase {
         for count in 32...256 {
             let expected = BaselineCornerCurlGeometry.patches(for: drag, stripCount: count)
             for _ in 0..<2 {
-                assertPatches(PaperCornerCurlGeometry.patches(for: drag, stripCount: count), expected,
+                Self.assertPatches(PaperCornerCurlGeometry.patches(for: drag, stripCount: count), expected,
                     context: "stripCount=\(count)")
             }
         }
@@ -81,7 +81,7 @@ final class CornerComputationEquivalenceTests: XCTestCase {
         let drag = try XCTUnwrap(seed.moved(to: CGPoint(x: 300.125, y: 146.4375)))
         DispatchQueue.concurrentPerform(iterations: 96) { index in
             let count = 32 + (index * 37) % 225
-            self.assertPatches(PaperCornerCurlGeometry.patches(for: drag, stripCount: count),
+            Self.assertPatches(PaperCornerCurlGeometry.patches(for: drag, stripCount: count),
                 BaselineCornerCurlGeometry.patches(for: drag, stripCount: count), context: "concurrent/\(count)")
         }
     }
@@ -168,13 +168,13 @@ final class CornerComputationEquivalenceTests: XCTestCase {
                                   file: StaticString = #filePath, line: UInt = #line) {
         let expected = BaselineCornerCurlGeometry.patches(for: drag, stripCount: stripCount)
         let actual = PaperCornerCurlGeometry.patches(for: drag, stripCount: stripCount)
-        assertPatches(actual, expected, context: context, file: file, line: line)
+        Self.assertPatches(actual, expected, context: context, file: file, line: line)
         assertShadow(drag, actual: actual, expected: expected, context: context, file: file, line: line)
         XCTAssertEqual(PaperCornerCurlGeometry.visiblePaperFraction(for: drag, stripCount: stripCount),
             BaselineCornerCurlGeometry.visiblePaperFraction(for: drag, stripCount: stripCount), context, file: file, line: line)
     }
 
-    private func assertPatches(_ actual: [PaperCornerPatch], _ expected: [BaselineCornerPatch], context: String,
+    private static func assertPatches(_ actual: [PaperCornerPatch], _ expected: [BaselineCornerPatch], context: String,
                                file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertEqual(actual.count, expected.count, context, file: file, line: line)
         for (index, pair) in zip(actual, expected).enumerated() {

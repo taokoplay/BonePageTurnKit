@@ -44,15 +44,20 @@ internal final class CoverTransitionDecoration {
     private weak var movingView: UIView?
     private weak var container: UIView?
     private let options: CoverRenderingOptions
+    private weak var underlay: UIView?
+    private var revealMask: UIView?
+    private let axis: PageTurnAxis
     private let horizontalShadowSign: CGFloat
     private var restoration: LayerRestoration?
     private var isInstalled = false
     private var isInvalidated = false
     internal private(set) var shadowView: UIView?
 
-    /// - Parameters: owner: 页面容器；page: 实际移动页；options: 已校验的装饰配置；horizontalShadowSign: LTR 为 1，RTL 为 -1。
+    /// underlay 只允许传入外壳自己的透明底页，宿主页面的 mask 不参与遮挡。
     init(owner: UIViewController, page: UIViewController, options: CoverRenderingOptions,
-         horizontalShadowSign: CGFloat) {
+         axis: PageTurnAxis, horizontalShadowSign: CGFloat, underlay: UIView?) {
+        self.axis = axis
+        self.underlay = underlay
         self.owner = owner
         self.page = page
         movingView = page.viewIfLoaded
@@ -65,15 +70,19 @@ internal final class CoverTransitionDecoration {
         // 通常由 finish 同步释放；宿主直接释放活动容器时也归还样式，不形成持有环。
         let saved = restoration
         let shadow = shadowView
+        let masked = underlay
+        let mask = revealMask
         if Thread.isMainThread {
             MainActor.assumeIsolated {
                 saved?.restore()
                 shadow?.removeFromSuperview()
+                if let mask, masked?.mask === mask { masked?.mask = nil }
             }
         } else {
             DispatchQueue.main.async {
                 saved?.restore()
                 shadow?.removeFromSuperview()
+                if let mask, masked?.mask === mask { masked?.mask = nil }
             }
         }
     }
@@ -87,7 +96,7 @@ internal final class CoverTransitionDecoration {
     /// 调用者必须先持有 helper，再安装，以便 UIKit 同步回调取消时能立即找到并清理它。
     /// - Returns: 安装结束后所有权仍有效时为 true。
     func install() -> Bool {
-        guard !isInstalled, !isInvalidated, options.isEnabled, ownsPage,
+        guard !isInstalled, !isInvalidated, options.isEnabled || underlay != nil, ownsPage,
               let movingView, let container else { return false }
         isInstalled = true
         if options.cornerRadius > 0 {
@@ -105,6 +114,13 @@ internal final class CoverTransitionDecoration {
             layer.cornerCurve = .circular
             guard installationIsValid() else { return false }
         }
+        if let underlay {
+            guard underlay.superview === container, underlay.layer.mask == nil else { return false }
+            let mask = makeRevealMask(for: movingView)
+            revealMask = mask
+            underlay.mask = mask
+            guard installationIsValid() else { return false }
+        }
         if options.shadowOpacity > 0 {
             let shadow = UIView(frame: movingView.frame)
             shadow.isUserInteractionEnabled = false
@@ -116,6 +132,7 @@ internal final class CoverTransitionDecoration {
             shadow.layer.shadowRadius = CGFloat(options.shadowRadius)
             shadow.layer.shadowOffset = CGSize(width: CGFloat(options.shadowOffsetX) * horizontalShadowSign,
                                                height: CGFloat(options.shadowOffsetY))
+            if underlay != nil { shadow.mask = makeRevealMask(for: movingView) }
             shadowView = shadow
             container.insertSubview(shadow, belowSubview: movingView)
             // didAddSubview 等回调可以取消事务；外层插入即使晚于清理完成，也不能留下孤儿阴影。
@@ -128,6 +145,25 @@ internal final class CoverTransitionDecoration {
         return true
     }
 
+    /// 反向裁掉移动页下的文字和阴影，保留原位置的真实壁纸。路径只建一次，
+    /// 后续仅平移 UIView，松手时跟随移动页的同一个 UIViewPropertyAnimator。
+    private func makeRevealMask(for moving: UIView) -> UIView {
+        let page = CGRect(origin: .zero, size: moving.bounds.size)
+        let exposed = page.offsetBy(dx: axis == .horizontal ? horizontalShadowSign * page.width : 0,
+                                    dy: axis == .vertical ? page.height : 0)
+        let extent = page.union(exposed)
+        let mask = UIView(frame: extent)
+        let path = UIBezierPath(rect: mask.bounds)
+        let hole = page.offsetBy(dx: -extent.minX, dy: -extent.minY)
+        path.append(UIBezierPath(roundedRect: hole, cornerRadius: min(moving.layer.cornerRadius, min(page.width, page.height) / 2)))
+        let shape = CAShapeLayer()
+        shape.frame = mask.bounds
+        shape.fillRule = .evenOdd
+        shape.path = path.cgPath
+        mask.layer.addSublayer(shape)
+        return mask
+    }
+
     /// - Returns: 安装仍然有效时为 true，否则幂等清理后返回 false。
     private func installationIsValid() -> Bool {
         guard isInstalled, !isInvalidated, ownsPage else { invalidate(); return false }
@@ -138,6 +174,12 @@ internal final class CoverTransitionDecoration {
     /// - Returns: 是否仍可绘制；失败时调用方应取消事务。
     func update(progress: CGFloat) -> Bool {
         guard installationIsValid(), let movingView else { return false }
+        if let revealMask {
+            guard let underlay, underlay.mask === revealMask, underlay.superview === container else { return false }
+            let origin = movingView.frame.origin
+            let dx = axis == .horizontal && horizontalShadowSign < 0 ? -movingView.bounds.width : 0
+            revealMask.frame.origin = CGPoint(x: origin.x - underlay.frame.minX + dx, y: origin.y - underlay.frame.minY)
+        }
         guard let shadow = shadowView else { return true }
         guard shadow.superview === container else { invalidate(); return false }
         shadow.frame = movingView.frame
@@ -158,6 +200,8 @@ internal final class CoverTransitionDecoration {
         restoration = nil
         let shadow = shadowView
         shadowView = nil
+        if let revealMask, underlay?.mask === revealMask { underlay?.mask = nil }
+        revealMask = nil
         saved?.restore()
         shadow?.removeFromSuperview()
     }

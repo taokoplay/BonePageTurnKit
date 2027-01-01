@@ -335,8 +335,8 @@ final class FullScreenReaderDemoViewController: UIViewController, UIGestureRecog
         frameLabel.isHidden = false
         frameLabel.text = frameMonitor.summary()
         frameLabelTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
             MainActor.assumeIsolated {
-                guard let self else { timer.invalidate(); return }
                 self.frameLabel.text = self.frameMonitor.summary()
             }
         }

@@ -51,7 +51,24 @@ let bodySize = layout.bodyFrame.size
 
 三档共享同一个稳定正文与装饰布局，只改变翻页容器及装饰所属层。固定背景始终覆盖外壳完整 bounds，随动背景每页各自拥有一个视图；任何模式都有 `backgroundColor` 作为全幅兜底，不会把正文留白当成白色默认底板。
 
-`motion` 在外壳创建时确定。切换移动策略时，宿主保存源位置并准备新的外壳；不要在进行中的事务里搬动同一页眉视图。已有 `PageTurnViewController` 和原始分页／连续接口保持可用。
+`motion` 初始值默认 `.contentOnly`。原 `showPaged(page:configuration:)` 使用当前范围；新增重载允许在同一外壳安装新范围。切换时宿主传入同一源位置对应的**未挂载**正文，不能重复交付正在展示的控制器。SDK 保留同一视口的正文矩形，重新安装 renderer、更新绑定，不虚构 `didCommit`。旧事务如在进行中，会通知取消。宿主负责保存每种效果的偏好和语义锚点。
+
+| 单页效果 | 方向 | 固定页眉页脚与背景 | 仅固定背景 | 整页翻动 |
+| --- | --- | --- | --- | --- |
+| 无动画、平移 | 横、纵 | 支持 | 支持 | 支持 |
+| 仿真、覆盖 | 横、纵 | 支持 | 不支持 | 支持 |
+| 其他分页效果 | 按 `supportedPresentations` | 不支持 | 不支持 | 支持 |
+
+```swift
+let configuration = PageTurnConfiguration(presentation: .paged(effect: .cover, axis: .vertical))
+let motions = try ReaderSurfaceViewController.supportedMotions(for: configuration)
+guard motions.contains(.contentOnly) else { throw ReaderSurfaceError.unsupportedPresentation }
+let paged = try surface.showPaged(page: currentBody, configuration: configuration, motion: .contentOnly)
+```
+
+查询会抛出配置本身的校验错误；合法双页或连续配置返回空数组，因为不由该单页接口安装。安装不支持的运动范围抛 `ReaderSurfaceError.unsupportedPresentation`，不替换旧页面。查询不承诺设备支持 Metal 或当前可以开始翻页。
+
+固定覆盖使用[真实页面与反向遮罩](CoverRendering.md)，不会透出底页正文。固定仿真的纸面和快照只占正文矩形；静态主题壁纸在两张正文快照中按相同位置取样，不抓页眉页脚。纯色兜底由 `backgroundColor` 提供，建议与主题纸色一致。更换主题图时重新安装展示以丢弃上一主题的预取结果。手势与点击坐标相对 `paged.view`，从宿主传入时使用 UIKit `convert`，不必旋转视图。
 
 ## 固定／随动装饰工厂
 
@@ -75,7 +92,7 @@ let surface = try ReaderSurfaceViewController(
 
 `makeHeader/makeFooter/makeBackground` 必须返回未挂载且互不重复的视图；不能把同一个视图同时交给当前页和下一页，也不能返回正文自己的视图。只有正文的 UIViewController 参与标准 containment，稳定状态可正常选字和交互。
 
-固定装饰每次安装展示方式时创建，之后使用 update 更新同一个实例，支持宿主自己的时钟／电量观察。随动装饰每页独立创建，工厂获得该页不可变身份与 readingInfo。切页成功或连续可见位置改变后更新当前装饰；翻页取消不提前显示目标页码。切换模式时仍转发旧事务的 didSettle 取消结果。
+固定装饰每次安装时创建，翻页期间复用。`didResolve` 仍是原页；在向宿主转发 `didCommit` 前，`update` 已把固定装饰切换为新页。`onReadingStatus` 仍在 `didSettle` 后交付，不因相同状态重复调用装饰更新。取消不切页码。随动装饰每页分别创建，工厂需按该页上下文填好标题和页码，供邻页在半翻时显示。切换展示时原事务的取消结果仍会交付。
 
 可通过 `headerView/footerView/backgroundView/currentBodyController` 读取当前真实视图，但布局由组件管理；业务内容可以修改，frame 不应由宿主竞争设置。工厂与状态更新闭包捕获宿主时使用弱引用。
 
@@ -156,9 +173,13 @@ SDK 在确认退出等待异步提交期间临时保留外壳及内部容器，�
 
 新外壳默认使用 `ReaderAdaptiveLayoutPolicy(prefersSpread: false)`，先避让安全区和实际保留区域，再计算装饰与正文。宿主已经限定好视口时可传 `viewportPolicy: nil` 使用整个 bounds，避免重复扣安全区；可以用 `updateViewportPolicy` 切换策略。沉浸阅读可按已有 Duo 接入规则选用 `.reservedRegions` 水平策略。背景始终位于完整 bounds，正文和装饰只占可读区域。
 
-本轮外壳支持单页：none／横纵 slide 可用三档；cover、curl、arch 仅允许 wholePage，保持完整快照与覆盖遮挡语义。continuous 仅 contentOnly。不支持的组合、双页配置或产生 spread 的视口策略会明确报错，不静默变换效果。原有 SDK 的双页、纸张与连续能力保持不变；逐侧独立页眉页脚的双页外壳尚未纳入本轮。
+本外壳只安装单页，连续只允许 `.contentOnly`。原始双页容器仍支持横向覆盖；纵向覆盖只支持单页自动书脊。系统卷页使用独立接口。
 
 ## 示例与验收
+
+新增组合从 `--fullscreen-reader` 的真实正文验收，见[全屏 Demo](FullScreenDemo.md)。`ReaderSurfaceMotionTests` 检查能力与实际安装、同锚点切换、遮挡像素、快照与回位；`ReaderSurfaceContainerTests` 检查 16 种单页配置及提交时序。
+
+### 原有外壳示例与历史验证
 
 `ReaderDemo` 启动参数 `--surface-reader` 打开组合示例。可追加 `--surface-chrome`、`--surface-whole`、`--continuous`、`--vertical`。界面提供三档移动、连续滚动、半翻预览、取消与装饰显隐，底部直接显示 body/header/footer/background 的位置与尺寸；纹理背景用于看清固定与随动。
 

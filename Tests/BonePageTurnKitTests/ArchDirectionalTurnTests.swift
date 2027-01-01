@@ -632,12 +632,6 @@ final class ArchDirectionalTurnTests: XCTestCase {
                 }
             }
             for effect in [PageTurnEffect.none, .cover, .slide] {
-                if effect == .cover, axis == .vertical {
-                    XCTAssertThrowsError(try reader(axis: axis, effect: effect)) {
-                        XCTAssertEqual($0 as? PageTurnError, .unsupportedPresentation)
-                    }
-                    continue
-                }
                 let reader = try reader(axis: axis, effect: effect)
                 defer { reader.invalidate() }
                 var requests = 0

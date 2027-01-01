@@ -200,7 +200,7 @@ final class UIKitContainerTests: XCTestCase {
         layout(root)
         let old = try root.showPaged(page: page("a"), configuration: .init(presentation: .paged(effect: .cover, axis: .horizontal)))
         layout(old)
-        XCTAssertThrowsError(try root.showPaged(page: page("b"), configuration: .init(presentation: .paged(effect: .cover, axis: .vertical))))
+        XCTAssertThrowsError(try root.showPaged(page: page("b"), configuration: .init(presentation: .paged(effect: .bookTurn, axis: .vertical))))
         XCTAssertTrue(root.pagedReader === old)
         XCTAssertTrue(old.isActive)
         let provider = Provider()

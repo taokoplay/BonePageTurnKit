@@ -14,7 +14,7 @@ enum DemoSnapshotBudget {
     }
 
     /// 当前主屏幕的自适应预算；在主线程使用。
-    static var recommended: Int {
+    @MainActor static var recommended: Int {
         let bounds = UIScreen.main.bounds
         return recommended(width: Double(bounds.width), height: Double(bounds.height),
                            scale: Double(UIScreen.main.scale))
@@ -60,7 +60,11 @@ struct FullScreenDemoSettings: Codable, Equatable {
     var allowPagingWhileZoomed: Bool = false
     /// 机型自适应默认值：两页原生像素 ×1.1（DemoSnapshotBudget.recommended），
     /// iPhone 18、iPhone Duo 折叠屏、iPad 及未来机型自动覆盖，不做设备型号表。
-    var paperPixels: Int = DemoSnapshotBudget.recommended
+    var paperPixels: Int
+
+    @MainActor init() {
+        paperPixels = DemoSnapshotBudget.recommended
+    }
     var paperStrips: Int = 128
     private var paperBackText: Bool?
     var showsCurlBacksideText: Bool {
@@ -232,10 +236,10 @@ struct FullScreenDemoSettings: Codable, Equatable {
             return error.message
         } catch let error as PageTurnError {
             switch error {
-            case .unsupportedPresentation: return "当前效果不支持所选翻页方向。覆盖翻页仅支持横向，连续阅读仅支持纵向。"
+            case .unsupportedPresentation: return "当前效果不支持所选翻页方向。立体纸页仅支持横向，连续阅读仅支持纵向。"
             case .unsupportedSpine:
                 return "书脊位置不支持当前组合：非纸张效果请选择自动；纸张单页可选自动、最小端或最大端，纸张双页可选自动或中央。"
-            case .unsupportedLayout, .invalidPageLayout: return "当前展示方式不支持所选页面布局。"
+            case .unsupportedLayout, .invalidPageLayout: return "当前展示方式不支持所选布局。纵向覆盖仅支持单页。"
             case .invalidPaperOptions: return "纸张快照应为 65536～16777216 像素，条带数应为 32～256。"
             default: return "SDK 无法接受当前翻页配置，请检查效果、布局及书脊位置。"
             }
@@ -301,9 +305,6 @@ private extension FullScreenDemoSettings {
         if pageLayout != "single", motion != "wholePage" {
             throw SettingsError(message: "当前双页与自适应示例需要整页运动：每侧阅读外壳通过公开双页容器组合。请选择“整页运动”。")
         }
-        if ["cover", "curl", "arch", "burn", "glitch", "fold", "shatter", "inkwash", "icecrack", "wave", "duo", "bookTurn"].contains(effect), motion != "wholePage" {
-            throw SettingsError(message: "覆盖、卷曲、拱形与整页 GPU 翻页需要整页运动，包括背景、页眉和页脚。")
-        }
         if pageLayout == "adaptive", spine != "automatic" {
             throw SettingsError(message: "自适应布局会在单页与双页之间切换，两者可用书脊不同。此示例要求选择“自动书脊”，并分别验证两种形态。")
         }
@@ -334,7 +335,16 @@ private extension FullScreenDemoSettings {
             layout: layout, readingOrder: sdkOrder,
             cover: .init(cornerRadius: coverCorner, shadowOpacity: shadowOpacity,
                          shadowRadius: shadowRadius, shadowOffsetX: shadowX, shadowOffsetY: shadowY))
-        try configuration.validate()
+        if layout == .single, case .paged = presentation {
+            let allowed = try ReaderSurfaceViewController.supportedMotions(for: configuration)
+            guard allowed.contains(sdkMotion) else {
+                throw SettingsError(message: allowed.contains(.contentOnly)
+                    ? "当前效果可选仅正文运动或整页运动，不支持仅固定背景。"
+                    : "当前效果需要整页运动，包括背景、页眉和页脚。")
+            }
+        } else {
+            try configuration.validate()
+        }
         return configuration
     }
 }
@@ -388,8 +398,8 @@ extension FullScreenDemoSettings {
 
     /// 范围是示例的输入保护，不代表 SDK 对所有宿主的理论上限。
     static var groups: [Group] { [
-        .init(title: "翻页布局", hint: "可以先修改多个选项再应用。连续阅读需要纵向、单页、仅正文运动；覆盖与纸张效果需要整页运动。", fields: [
-            .init("effect", "翻页效果", "覆盖翻页仅支持横向。", .choice(\.effect, [
+        .init(title: "翻页布局", hint: "单页仿真和覆盖可选固定页眉页脚或整页运动。连续阅读需要纵向、单页、仅正文运动。", fields: [
+            .init("effect", "翻页效果", "纵向覆盖仅适用于单页。", .choice(\.effect, [
                 .init("none", "无动画"), .init("slide", "平移"), .init("cover", "覆盖"),
                 .init("curl", "卷曲纸张"), .init("arch", "拱形纸张"), .init("burn", "火焰烧穿"),
                 .init("glitch", "电视故障"), .init("fold", "折纸翻页"), .init("shatter", "碎片飞散"),
@@ -402,7 +412,7 @@ extension FullScreenDemoSettings {
             .init("pageLayout", "页面布局", "双页与自适应需要整页运动。", .choice(\.pageLayout, [.init("single", "单页"), .init("spread", "双页"), .init("adaptive", "自适应")])),
             .init("spine", "书脊位置", "自适应仅可用自动；纸张单页支持两端，纸张双页支持中央。", .choice(\.spine, [
                 .init("automatic", "自动书脊"), .init("minimum", "最小端"), .init("center", "中央"), .init("maximum", "最大端")])),
-            .init("motion", "页面运动范围", .choice(\.motion, [.init("contentOnly", "仅正文运动"), .init("contentAndChrome", "正文与页眉页脚运动"), .init("wholePage", "整页运动")])),
+            .init("motion", "页面运动范围", .choice(\.motion, [.init("contentOnly", "仅正文运动（固定页眉页脚）"), .init("contentAndChrome", "正文与页眉页脚运动（仅固定背景）"), .init("wholePage", "整页运动")])),
             .init("safeArea", "避开系统安全区", .toggle(\.safeArea)),
             .init("reservedRegions", "使用系统保留区域", "需支持此能力的工具链及 iOS 27.1 或更新版本；关闭安全区时不应用。", .toggle(\.reservedRegions)),
             .init("prefersSpread", "自适应时优先双页", "由可读尺寸及当前视口共同决定。", .toggle(\.prefersSpread)),

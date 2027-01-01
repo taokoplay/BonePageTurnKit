@@ -127,18 +127,11 @@ extension FullScreenReaderDemoViewController {
 
     /// - Parameter factory: 本场景的内容来源；每次工厂创建独立装饰视图。
     private func decorations(factory: FullScreenDemoContentFactory) -> ReaderSurfaceDecorations {
-        ReaderSurfaceDecorations(makeHeader: { context in
-            let label = UILabel(); label.font = .preferredFont(forTextStyle: .caption1); label.adjustsFontForContentSizeCategory = true
-            label.textColor = .secondaryLabel; label.textAlignment = .center
-            label.text = FullScreenDemoContentFactory.articleTitle; label.accessibilityIdentifier = "reader-header"
-            return label
-        }, makeFooter: { _ in
-            let label = UILabel(); label.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
-            label.textColor = .secondaryLabel; label.textAlignment = .center; label.accessibilityIdentifier = "reader-footer"
-            return label
-        }, makeBackground: { _ in factory.makeBackground() }, update: { views, context in
+        func heading(_ context: ReaderSurfaceContext) -> String {
             let index = Int(context.identity?.unitID ?? "") ?? 0
-            (views.header as? UILabel)?.text = factory.units.indices.contains(index) ? factory.units[index].title : FullScreenDemoContentFactory.articleTitle
+            return factory.units.indices.contains(index) ? factory.units[index].title : FullScreenDemoContentFactory.articleTitle
+        }
+        func pagination(_ context: ReaderSurfaceContext) -> String {
             let total: String
             switch context.readingInfo.pagination.book?.total {
             case .exact(let count): total = String(count)
@@ -146,7 +139,21 @@ extension FullScreenReaderDemoViewController {
             default: total = "—"
             }
             let current = context.readingInfo.pagination.book?.current.map(String.init) ?? "—"
-            (views.footer as? UILabel)?.text = "\(current) / \(total)"
+            return "\(current) / \(total)"
+        }
+        return ReaderSurfaceDecorations(makeHeader: { context in
+            let label = UILabel(); label.font = .preferredFont(forTextStyle: .caption1); label.adjustsFontForContentSizeCategory = true
+            label.textColor = .secondaryLabel; label.textAlignment = .center
+            label.text = heading(context); label.accessibilityIdentifier = "reader-header"
+            return label
+        }, makeFooter: { context in
+            let label = UILabel(); label.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+            label.textColor = .secondaryLabel; label.textAlignment = .center; label.accessibilityIdentifier = "reader-footer"
+            label.text = pagination(context)
+            return label
+        }, makeBackground: { _ in factory.makeBackground() }, update: { views, context in
+            (views.header as? UILabel)?.text = heading(context)
+            (views.footer as? UILabel)?.text = pagination(context)
         })
     }
 

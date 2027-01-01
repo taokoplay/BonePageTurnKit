@@ -4,7 +4,7 @@
 
 用户提出将动画效果与方向分别建模，例如“平移”是一种效果，“左右/上下”是两种方向。本设计采用 `PageTurnEffect` 与 `PageTurnAxis` 表达这一点，不再为横向、纵向各建立一组重复的效果枚举。
 
-当前实现 none/slide/curl/arch 横纵、cover 横向与 continuous 纵向；分页和连续自动阅读是独立驱动。分页增加 single/spread 编排与显式 LTR/RTL，单页纸张支持 automatic/minimum/maximum，双页纸张支持 automatic/center。完整能力见 `supportedPresentations`、`supportedSpines(for:layout:)` 和 [双页、漫画与缩放](SpreadComicAndZoom.md)。
+单页 none/slide/cover/curl/arch 支持横纵，双页 cover 仅横向，continuous 仅纵向；分页和连续自动阅读是独立驱动。分页支持显式 LTR/RTL，单页仿真与拱页支持 automatic/minimum/maximum，双页纸张支持 automatic/center。按布局查 `supportedSpines(for:layout:)`，按单页配置查 [外壳运动范围](ReaderSurface.md)。
 
 ## 三个概念
 
@@ -62,7 +62,7 @@ let verticalContinuous = PageTurnPresentation.continuous(axis: .vertical)
 | --- | --- | --- | --- |
 | paged + none | 已实现 | 已实现 | 无过渡动画，轴向影响手势与相邻页动作映射 |
 | paged + slide | 已实现 | 已实现 | 两个真实页面沿所选轴向一起平移 |
-| paged + cover | 已实现 | 明确拒绝 | 当前覆盖几何基于 x 轴 |
+| paged + cover | 已实现 | 单页 | 当前页向左／上移开，回翻时上一页从左／上方盖回；仅横向 RTL 镜像 |
 | paged + curl | 已实现 | 已实现 | 单页卷曲或中央真实双页；轴向几何与采样成对映射 |
 | paged + arch | 已实现 | 已实现 | 单页／中央双页拱起曲面；保留真实页面及受预算约束的临时快照 |
 | paged + bookTurn | 已实现 | 明确拒绝 | [立体纸页](PaperBookTurn.md)：单页自动书脊，双页自动或中央书脊 |
@@ -71,7 +71,7 @@ let verticalContinuous = PageTurnPresentation.continuous(axis: .vertical)
 
 效果与轴向独立不等于所有组合都有效。SDK应提供可查询的支持范围，并在应用配置时统一验证；验证失败保持当前展示与配置，返回明确错误，不静默降级。
 
-旧配置的兼容回退由宿主明确处理。扩展轴向不新增重复的 verticalCurl/verticalArch 枚举，支持范围与实际后端一致；当前仍拒绝纵向覆盖及水平连续滚动。
+旧配置的兼容回退由宿主明确处理。轴向不新增重复效果枚举；纵向双页覆盖、水平连续滚动仍不支持。`supportedPresentations` 表示至少一种布局可用，书脊数组为空代表该布局不可用。
 
 ## 与旧App配置的映射
 

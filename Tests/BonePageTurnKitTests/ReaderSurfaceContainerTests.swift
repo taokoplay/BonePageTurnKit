@@ -155,6 +155,56 @@ final class ReaderSurfaceContainerTests: XCTestCase {
         XCTAssertEqual(header.text, "页眉 b")
     }
 
+    func testFixedChromeIsCurrentInsideCommitAndStatusIsNotDuplicated() throws {
+        var updates: [String] = []
+        let surface = try surface(decorations: .init(makeHeader: { _ in UILabel() }, makeFooter: { _ in UILabel() }, update: { views, context in
+            let id = context.identity?.unitID ?? "?"
+            updates.append(id)
+            (views.header as? UILabel)?.text = id
+            (views.footer as? UILabel)?.text = id
+        }))
+        defer { surface.invalidate() }
+        let paged = try show(surface, axis: .vertical)
+        var events: [String] = []
+        surface.onTransition = { [weak surface] event in
+            let expected: String
+            switch event {
+            case .willBegin: events.append("begin"); expected = "a"
+            case .didResolve: events.append("resolve"); expected = "a"
+            case .didCommit: events.append("commit"); expected = "b"
+            case .didSettle: events.append("settle"); expected = "b"
+            }
+            XCTAssertEqual((surface?.headerView as? UILabel)?.text, expected)
+            XCTAssertEqual((surface?.footerView as? UILabel)?.text, expected)
+        }
+        surface.onReadingStatus = { if $0.identity.unitID == "b" { events.append("status") } }
+        XCTAssertTrue(try paged.turn(.next, animated: false))
+        XCTAssertEqual(events, ["begin", "resolve", "commit", "settle", "status"])
+        XCTAssertEqual(updates.filter { $0 == "b" }.count, 1)
+    }
+
+    func testSixteenSinglePageInstallationsKeepOneBodyAndNeverCommit() throws {
+        for effect in [PageTurnEffect.none, .slide, .cover, .curl] {
+            for axis in [PageTurnAxis.horizontal, .vertical] {
+                for motion in [ReaderSurfaceMotion.wholePage, .contentOnly] {
+                    let surface = try surface(motion)
+                    defer { surface.invalidate() }
+                    surface.onTransition = { _ in XCTFail("安装配置不应产生翻页事务") }
+                    let pager = try show(surface, axis: axis, effect: effect)
+                    let layout = try XCTUnwrap(surface.layout)
+                    XCTAssertEqual(pager.configuration.presentation, .paged(effect: effect, axis: axis))
+                    XCTAssertEqual(layout.bodyFrame, try metrics.layout(in: surface.view.bounds).bodyFrame)
+                    XCTAssertEqual(pager.view.convert(pager.view.bounds, to: surface.view), layout.rendererFrame)
+                    let body = try XCTUnwrap(surface.currentBodyController?.viewIfLoaded)
+                    XCTAssertEqual(body.convert(body.bounds, to: surface.view), layout.bodyFrame)
+                    let header = try XCTUnwrap(surface.headerView)
+                    XCTAssertEqual(header.convert(header.bounds, to: surface.view), layout.headerFrame)
+                    XCTAssertEqual(header.isDescendant(of: pager.view), motion == .wholePage)
+                }
+            }
+        }
+    }
+
     func testWholePageContainsHeaderFooterAndBackgroundDuringPaper() throws {
         for effect in [PageTurnEffect.curl, .arch] {
             let surface = try surface(.wholePage)
@@ -274,7 +324,7 @@ final class ReaderSurfaceContainerTests: XCTestCase {
         let layout = surface.layout
         XCTAssertThrowsError(try surface.updateMetrics(.init(headerHeight: .nan)))
         XCTAssertEqual(surface.layout, layout)
-        XCTAssertThrowsError(try surface.showPaged(page: page("c"), configuration: .init(presentation: .paged(effect: .curl, axis: .horizontal))))
+        XCTAssertThrowsError(try surface.showPaged(page: page("c"), configuration: .init(presentation: .paged(effect: .arch, axis: .horizontal))))
         XCTAssertTrue(surface.pagedReader === paged)
         XCTAssertTrue(paged.isActive)
         let occupied = UIViewController(); let owner = UIViewController(); owner.addChild(occupied)

@@ -241,7 +241,8 @@ final class PaperTransitionView: UIView {
          cachedTarget: CGImage? = nil,
          cachedTargetTexture: PaperCornerMetalRenderer.TextureSnapshot? = nil,
          effectOrigin: CGPoint? = nil, backdropColor: UIColor? = nil,
-         defersCornerTextureUpload: Bool = false, allowsLiveCornerBackdrop: Bool = false) throws {
+         defersCornerTextureUpload: Bool = false, allowsLiveCornerBackdrop: Bool = false,
+         fixedBackground: FixedBackground? = nil) throws {
         try options.validate()
         guard effect == .curl || effect == .arch || effect.isWholePageMetalEffect else { throw PageTurnError.unsupportedPresentation }
         let size = currentView.bounds.size
@@ -274,8 +275,8 @@ final class PaperTransitionView: UIView {
         didReuseTargetSnapshot = cachedTarget != nil
         let backdrop = backdropColor ?? currentView.superview.map(Self.snapshotBackdrop(for:))
             ?? UIColor.systemBackground.resolvedColor(with: currentView.traitCollection)
-        let current = try reused ?? Self.capture(currentView, plan: plan, backdropColor: backdrop)
-        let target = try cachedTarget ?? Self.capture(targetView, plan: plan, backdropColor: backdrop)
+        let current = try reused ?? Self.capture(currentView, plan: plan, backdropColor: backdrop, fixedBackground: fixedBackground)
+        let target = try cachedTarget ?? Self.capture(targetView, plan: plan, backdropColor: backdrop, fixedBackground: fixedBackground)
         let moving = direction == .next ? current : target
         let landing = direction == .next ? target : current
         let prepared: [PreparedStrip]
@@ -301,7 +302,8 @@ final class PaperTransitionView: UIView {
         self.requestedStripCount = options.stripCount
         self.curlBacksideTextOpacity = effect == .curl && spine != .center && options.showsCurlBacksideText ? 0.52 : 0
         let movingView = direction == .next ? currentView : targetView
-        let movingPaperColor = Self.paperColor(for: movingView, backdrop: backdrop)
+        let base = fixedBackground.map { Self.paperColor(for: $0.view, backdrop: backdrop) } ?? backdrop
+        let movingPaperColor = Self.paperColor(for: movingView, backdrop: base)
         self.paperColor = movingPaperColor
         self.cornerPaperColor = movingPaperColor
         self.currentImage = current
@@ -315,7 +317,7 @@ final class PaperTransitionView: UIView {
         isOpaque = !(effect == .curl && spine != .center && cornerDriven)
         isUserInteractionEnabled = false
         clipsToBounds = true
-        backgroundColor = Self.paperColor(for: currentView, backdrop: backdrop)
+        backgroundColor = Self.paperColor(for: currentView, backdrop: base)
         overrideUserInterfaceStyle = currentView.traitCollection.userInterfaceStyle
         if effect.isWholePageMetalEffect {
             // 依赖触点的效果无输入时使用默认起火点或裂源；水墨的圆周接触点单独传入。
@@ -841,11 +843,26 @@ extension PaperTransitionView {
         return translucent.reversed().reduce(base) { composite($1, over: $0) }
     }
 
+    /// 在阅读器坐标系取同一块壁纸，离屏邻页不依赖其自身的窗口坐标。
+    @MainActor
+    struct FixedBackground {
+        let view: UIView
+        let origin: CGPoint
+
+        init?(_ background: UIView?, viewport: UIView) {
+            guard let background, !background.isHidden, background.superview != nil else { return nil }
+            view = background
+            let point = background.convert(CGPoint.zero, to: viewport)
+            origin = CGPoint(x: point.x - viewport.bounds.minX, y: point.y - viewport.bounds.minY)
+        }
+    }
+
     /// 在确定预算后才分配画布。整数像素尺寸配合 scale=1，避免 UIKit 向上取整突破预算。
     /// - Parameters: view: 已布局的页面；plan: 预先校验的两图像素计划；backdropColor: 离屏页借用的阅读底色。
     /// - Returns: 不含 UIImage 包装的零原点位图。
     /// - Throws: 无法生成与预算计划一致的位图时抛出 snapshotUnavailable。
-    static func capture(_ view: UIView, plan: PaperSnapshotPlan, backdropColor: UIColor? = nil) throws -> CGImage {
+    static func capture(_ view: UIView, plan: PaperSnapshotPlan, backdropColor: UIColor? = nil,
+                        fixedBackground: FixedBackground? = nil) throws -> CGImage {
         let backdrop = backdropColor ?? view.superview.map(snapshotBackdrop(for:))
             ?? UIColor.systemBackground.resolvedColor(with: view.traitCollection)
         let pixelSize = CGSize(width: plan.pixelWidth, height: plan.pixelHeight)
@@ -860,6 +877,13 @@ extension PaperTransitionView {
             context.fill(CGRect(origin: .zero, size: pixelSize))
             // 各轴按整像素画布拟合；误差小于一个像素，不裁掉页面最末行或最末列。
             context.scaleBy(x: pixelSize.width / view.bounds.width, y: pixelSize.height / view.bounds.height)
+            // 直接画入现有正文画布；不抓外壳、装饰或额外的全屏背景图。
+            if let fixedBackground {
+                context.saveGState()
+                context.translateBy(x: fixedBackground.origin.x, y: fixedBackground.origin.y)
+                fixedBackground.view.layer.render(in: context)
+                context.restoreGState()
+            }
             context.translateBy(x: -view.bounds.minX, y: -view.bounds.minY)
             view.layer.render(in: context)
         }

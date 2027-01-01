@@ -37,7 +37,7 @@ final class ReaderSpreadLayoutTests: XCTestCase {
                     let presentation = PageTurnPresentation.paged(effect: effect, axis: axis)
                     for spine in [PageSpinePlacement.automatic, .minimum, .maximum, .center] {
                         let config = PageTurnConfiguration(presentation: presentation, spine: spine, layout: layout)
-                        let expected = !(effect == .cover && axis == .vertical) &&
+                        let expected = !(effect == .cover && axis == .vertical && layout == .spread) &&
                             ((effect == .curl || effect == .arch)
                              ? (layout == .single ? spine != .center : (spine == .automatic || spine == .center))
                              : spine == .automatic)

@@ -155,6 +155,8 @@ final class PaperCornerMetalRenderer {
             collectionSubmissionStart = submittedFrameCount
         }
     }
+    // drawable 在任意队列回执，只把值送回主线程，不把可变渲染器传入 Metal 回调。
+    private var recordOnMain: (@MainActor @Sendable (TimeInterval, UUID) -> Void)?
     private(set) var presentationCollectionID = UUID()
     private(set) var presentedFrameCount = 0
     private var collectionSubmissionStart = 0
@@ -211,6 +213,9 @@ final class PaperCornerMetalRenderer {
             slots.append(Slot(buffer: buffer))
         }
         vertices.reserveCapacity(maximumVertices)
+        recordOnMain = { [weak self] timestamp, collectionID in
+            self?.recordPresentedTime(timestamp, collectionID: collectionID)
+        }
     }
 
     private func bindTextures(_ pages: (current: TextureSnapshot, target: TextureSnapshot), uploadCount: Int) {
@@ -421,13 +426,11 @@ final class PaperCornerMetalRenderer {
         }
         if let drawable {
             #if !targetEnvironment(simulator)
-            if collectsPresentationMetrics {
+            if collectsPresentationMetrics, let recordOnMain {
                 let collectionID = presentationCollectionID
-                drawable.addPresentedHandler { [weak self] presented in
+                drawable.addPresentedHandler { presented in
                     let timestamp = presented.presentedTime
-                    DispatchQueue.main.async { [weak self] in
-                        self?.recordPresentedTime(timestamp, collectionID: collectionID)
-                    }
+                    DispatchQueue.main.async { recordOnMain(timestamp, collectionID) }
                 }
             }
             #endif

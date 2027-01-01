@@ -66,8 +66,9 @@ public struct PageTurnConfiguration: Sendable, Equatable {
         guard Self.supportedPresentations.contains(presentation) else {
             throw PageTurnError.unsupportedPresentation
         }
-        if case .continuous = presentation, layout != .single { throw PageTurnError.unsupportedLayout }
-        guard Self.supportedSpines(for: presentation, layout: layout).contains(spine) else { throw PageTurnError.unsupportedSpine }
+        let spines = Self.supportedSpines(for: presentation, layout: layout)
+        guard !spines.isEmpty else { throw PageTurnError.unsupportedLayout }
+        guard spines.contains(spine) else { throw PageTurnError.unsupportedSpine }
         try paper.validate()
         try cover.validate()
     }
@@ -76,6 +77,7 @@ public struct PageTurnConfiguration: Sendable, Equatable {
         .paged(effect: .none, axis: .horizontal),
         .paged(effect: .none, axis: .vertical),
         .paged(effect: .cover, axis: .horizontal),
+        .paged(effect: .cover, axis: .vertical),
         .paged(effect: .slide, axis: .horizontal),
         .paged(effect: .slide, axis: .vertical),
         .paged(effect: .curl, axis: .horizontal),
@@ -112,7 +114,8 @@ public struct PageTurnConfiguration: Sendable, Equatable {
             return layout == .spread ? [.automatic, .center] : [.automatic, .minimum, .maximum]
         case .paged(effect: .bookTurn, axis: _):
             return layout == .spread ? [.automatic, .center] : [.automatic]
-        case .continuous: return layout == .single ? [.automatic] : []
+        case .continuous, .paged(effect: .cover, axis: .vertical):
+            return layout == .single ? [.automatic] : []
         default: return [.automatic]
         }
     }

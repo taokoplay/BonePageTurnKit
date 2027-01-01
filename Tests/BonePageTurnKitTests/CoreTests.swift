@@ -230,7 +230,8 @@ final class CoreTests: XCTestCase {
             .paged(effect: .wave, axis: .horizontal), .paged(effect: .wave, axis: .vertical),
             .paged(effect: .duo, axis: .horizontal), .paged(effect: .duo, axis: .vertical),
             .paged(effect: .bookTurn, axis: .horizontal),
-            .paged(effect: .cover, axis: .horizontal), .continuous(axis: .vertical)
+            .paged(effect: .cover, axis: .horizontal), .paged(effect: .cover, axis: .vertical),
+            .continuous(axis: .vertical)
         ]
         XCTAssertEqual(PageTurnConfiguration.supportedPresentations.count, expected.count)
         for presentation in expected {
@@ -247,6 +248,12 @@ final class CoreTests: XCTestCase {
                     assertError(.unsupportedPresentation) { try configuration.validate() }
                 }
             }
+        }
+        let verticalCover = PageTurnPresentation.paged(effect: .cover, axis: .vertical)
+        XCTAssertEqual(PageTurnConfiguration.supportedSpines(for: verticalCover), [.automatic])
+        XCTAssertTrue(PageTurnConfiguration.supportedSpines(for: verticalCover, layout: .spread).isEmpty)
+        assertError(.unsupportedLayout) {
+            try PageTurnConfiguration(presentation: verticalCover, layout: .spread).validate()
         }
         XCTAssertNoThrow(try PageTurnConfiguration(presentation: .continuous(axis: .vertical)).validate())
         assertError(.unsupportedPresentation) {
