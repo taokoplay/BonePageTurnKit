@@ -190,9 +190,8 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
     internal var hasCachedPaperSnapshot: Bool { paperSnapshotCache != nil }
     private var pending: Pending?
     private var animator: UIViewPropertyAnimator?
-    /// 仅由阅读外壳在安装时设置；原始分页控制器不接管宿主页面的遮罩。
-    internal var hasFixedSurface = false
-    internal weak var fixedSurfaceBackground: UIView?
+    private var hasFixedChrome = false
+    private var fixedSurfaceBackground: PaperTransitionView.FixedBackground?
     private var coverDecoration: CoverTransitionDecoration?
     internal var activeCoverDecoration: CoverTransitionDecoration? { coverDecoration }
     private struct PaperRelease {
@@ -596,8 +595,19 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
         scheduleCurrentPageReplacement()
     }
 
-    /// 固定壁纸的取样区域改变时也要清空离屏邻页；不改变正文绑定或页码。
+    /// 只由外壳在安装时调用，直接使用分页控制器不改变宿主的图层。
+    internal func configureSurface(motion: ReaderSurfaceMotion, background: UIView?) {
+        hasFixedChrome = motion.keepsChromeFixed
+        if motion.keepsBackgroundFixed, paperEffect == .curl, let background {
+            fixedSurfaceBackground = PaperTransitionView.FixedBackground(view: background)
+        } else {
+            fixedSurfaceBackground = nil
+        }
+    }
+
+    /// 同时清理固定壁纸、当前页、离屏邻页和近期快照，不改变正文绑定或页码。
     internal func clearPaperSnapshots() {
+        fixedSurfaceBackground?.invalidate()
         paperSnapshotCache = nil
         neighborPrefetches.removeAll(keepingCapacity: false)
         recentCurlSnapshots.removeAll(keepingCapacity: false)
@@ -1319,9 +1329,7 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
 
     /// 终止 renderer；动画完成闭包与后续操作不能再次提交。调用方切换模式或退出时调用。
     public func invalidate() {
-        paperSnapshotCache = nil
-        neighborPrefetches.removeAll(keepingCapacity: false)
-        recentCurlSnapshots.removeAll(keepingCapacity: false)
+        clearPaperSnapshots()
         neighborPrefetchScheduled = false
         guard isActive else { return }
         isActive = false
@@ -1799,8 +1807,18 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
         pending?.transition.id == transitionID && currentPage.controller.viewIfLoaded === currentView
     }
 
+    /// 按真实页面的最终偏移避让固定装饰，回弹和取消也要同步还原。
+    private func alignFixedChrome() {
+        guard hasFixedChrome, axis == .vertical, usesSlide || usesCover, let canvas = viewIfLoaded else { return }
+        for case let page as ReaderSurfacePageViewController in children {
+            guard let pageView = page.viewIfLoaded, pageView.superview === canvas else { continue }
+            page.alignFixedChrome(pageOffset: pageView.frame.minY - canvas.bounds.minY, turning: pending != nil)
+        }
+    }
+
     /// 根据进度布局真实页面；每次可重入的视图写入后核对页面及事务身份。
     private func layoutPages() {
+        defer { alignFixedChrome() }
         if usesCover { layoutCoverPages(); return }
         guard isViewLoaded, let currentView = currentPage.controller.viewIfLoaded else { return }
         let transitionID = pending?.transition.id
@@ -1894,16 +1912,17 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
         guard validateCoverOwnership(transitionID: transitionID) else { return }
         incomingView.isHidden = false
         guard validateCoverOwnership(transitionID: transitionID) else { return }
-        let movingPage = pending.transition.direction == .next ? currentPage.controller : pending.page.controller
-        let moving = pending.transition.direction == .next ? currentView : incomingView
-        let fraction = pending.transition.direction == .next ? forwardSign * pending.progress : forwardSign * (1 - pending.progress)
-        moving.frame = frame(offset: fraction * extent)
-        guard validateCoverOwnership(transitionID: transitionID), configuration.cover.isEnabled || hasFixedSurface else { return }
+        let isNext = pending.transition.direction == .next
+        let movingPage = isNext ? currentPage.controller : pending.page.controller
+        let moving = isNext ? currentView : incomingView
+        let fraction = isNext ? pending.progress : 1 - pending.progress
+        moving.frame = frame(offset: forwardSign * fraction * extent)
+        guard validateCoverOwnership(transitionID: transitionID), configuration.cover.isEnabled || hasFixedChrome else { return }
         if coverDecoration == nil {
-            let stationary = pending.transition.direction == .next ? incomingView : currentView
+            let stationary = isNext ? incomingView : currentView
             let decoration = CoverTransitionDecoration(owner: self, page: movingPage, options: configuration.cover,
                                                        axis: axis, horizontalShadowSign: -forwardSign,
-                                                       underlay: hasFixedSurface ? stationary : nil)
+                                                       underlay: hasFixedChrome ? stationary : nil)
             coverDecoration = decoration
             guard decoration.install(), validateCoverOwnership(transitionID: transitionID), coverDecoration === decoration else {
                 decoration.invalidate()
@@ -1986,7 +2005,7 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
                                               effectOrigin: pending?.effectOrigin, backdropColor: backdrop,
                                               defersCornerTextureUpload: defersCornerTextureUpload,
                                               allowsLiveCornerBackdrop: view.window != nil,
-                                              fixedBackground: .init(fixedSurfaceBackground, viewport: view))
+                                              fixedBackground: fixedSurfaceBackground)
         guard canAttach(transitionID: transition.id) else { overlay.invalidateResources(); return false }
         guard view.bounds.size == size else { overlay.invalidateResources(); throw PageTurnError.snapshotUnavailable }
         if canKeepRecent, retainsRecentCurlSnapshots, let reused {
@@ -2193,7 +2212,6 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
         let traits = view.traitCollection
         let displayScale = Double(max(1, traits.displayScale))
         let backdrop = PaperTransitionView.snapshotBackdrop(for: view)
-        let fixedBackground = PaperTransitionView.FixedBackground(fixedSurfaceBackground, viewport: view)
         neighborPrefetches.removeAll { $0.size != size || $0.pixels != pixels || !$0.backdrop.isEqual(backdrop)
             || !Self.matchesPrefetchAppearance($0.traits, traits) }
         // 当前页快照缺失（首屏、尺寸变化或替换后）：先补当前页。
@@ -2202,7 +2220,7 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
            let plan = PaperTurnGeometry.snapshotPlan(width: Double(size.width), height: Double(size.height),
                displayScale: displayScale, maximumSnapshotPixels: pixels),
            let image = try? PaperTransitionView.capture(currentView, plan: plan, backdropColor: backdrop,
-                                                        fixedBackground: fixedBackground) {
+                                                        transparent: fixedSurfaceBackground != nil) {
             paperSnapshotCache = (currentPage.identity, presentationID, size, pixels, image,
                 PaperCornerMetalRenderer.prefetchTexture(image), currentView.traitCollection, backdrop)
         }
@@ -2226,7 +2244,7 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
                   let plan = PaperTurnGeometry.snapshotPlan(width: Double(size.width), height: Double(size.height),
                     displayScale: displayScale, maximumSnapshotPixels: pixels),
                   let image = try? PaperTransitionView.capture(neighborView, plan: plan, backdropColor: backdrop,
-                                                               fixedBackground: fixedBackground) else { continue }
+                                                               transparent: fixedSurfaceBackground != nil) else { continue }
             neighborPrefetches.removeAll { $0.identity == neighbor.identity }
             neighborPrefetches.append(NeighborPrefetch(identity: neighbor.identity, image: image,
                 texture: PaperCornerMetalRenderer.prefetchTexture(image), size: size, pixels: pixels,
@@ -2237,11 +2255,9 @@ public final class PagedReaderViewController: UIViewController, UIGestureRecogni
     /// 内存告警取消纸张事务并暂停自动驱动，防止立即再次申请快照。
     public override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
-        paperSnapshotCache = nil
+        clearPaperSnapshots()
         // 内存告警后暂停自动预取，直到下一次成功翻页再恢复，避免刚清完就重新抓两张整页图。
         prefetchSuspended = true
-        neighborPrefetches.removeAll(keepingCapacity: false)
-        recentCurlSnapshots.removeAll(keepingCapacity: false)
         guard paperEffect != nil else { return }
         pauseAutomaticReading()
         cancelTransition(reason: .memoryWarning)

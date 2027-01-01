@@ -98,7 +98,9 @@ try paged.turn(.next)
 
 `ReaderSurfaceViewController` 是可选的阅读页面外壳，支持“只动正文”“正文和页眉页脚移动”“整页连背景移动”三档。连续模式固定为只滚正文。宿主仍提供真实正文控制器和业务装饰视图，背景可以使用图片并始终覆盖外壳全幅。
 
-**未发布变更**：单页仿真、覆盖、平移和无动画均可选择横向或纵向，以及固定页眉页脚或整页翻动，共 16 种组合。`ReaderSurfaceViewController.supportedMotions(for:)` 与 `showPaged(page:configuration:motion:)` 使用同一套规则。固定装饰在 `didCommit` 回调前更新。详见[单页组合表与接入示例](Docs/ReaderSurface.md)。这些新增能力不在 `v0.1.0` 中。
+`v0.2.0` 起，单页仿真、覆盖、平移和无动画均可选择横向或纵向，以及固定页眉页脚或整页翻动，共 16 种组合。`ReaderSurfaceViewController.supportedMotions(for:)` 与 `showPaged(page:configuration:motion:)` 使用同一套规则。固定装饰在 `didCommit` 回调前更新。详见[单页组合表与接入示例](Docs/ReaderSurface.md)。
+
+**未发布修正**：分页画布始终使用外壳完整 `bounds`，切换固定状态仅改变图层归属，不再缩小翻页范围。`bodyFrame` 仍用于正文排版，只有连续滚动将其用作滚动视口。
 
 `layout` 和 `onLayoutChange` 输出同一坐标系中的 `bodyFrame/headerFrame/footerFrame/backgroundFrame/rendererFrame`，可直接取得 origin、size 或用 bodyFrame.size 排版；关闭的页眉页脚槽位为 nil。`layout(in:)` 转换为宿主坐标，`currentPageFrames(in:)` 查询平移／覆盖时的当前页平面位置；纸张曲面过渡期间返回 nil，不把隐藏原页矩形冒充实际曲面。改变装饰高度时统一重算正文，并使旧排版回填失效。
 

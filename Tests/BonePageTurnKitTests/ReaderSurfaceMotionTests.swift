@@ -146,6 +146,35 @@ final class ReaderSurfaceMotionTests: XCTestCase {
         XCTAssertEqual((host.footerView as? UILabel)?.text, "z")
     }
 
+    func testFixedAndMovingPagesUseIdenticalEdgesAndReleaseDistance() throws {
+        for axis in [PageTurnAxis.horizontal, .vertical] {
+            for effect in [PageTurnEffect.cover, .slide] {
+                let host = try surface()
+                defer { host.invalidate() }
+                let config = PageTurnConfiguration(presentation: .paged(effect: effect, axis: axis))
+                for motion in try ReaderSurfaceViewController.supportedMotions(for: config) {
+                    let reader = try host.showPaged(page: Self.page("a"), configuration: config, motion: motion)
+                    let frame = host.view.bounds
+                    XCTAssertEqual(reader.view.bounds.size, frame.size)
+                    XCTAssertEqual(host.layout?.bodyFrame, CGRect(x: 15, y: 40, width: 320, height: 480))
+                    let edge = CGPoint(x: frame.maxX - 2, y: frame.maxY - 2)
+                    XCTAssertTrue(reader.view.point(inside: reader.view.convert(edge, from: host.view), with: nil))
+                    XCTAssertTrue(try reader.beginInteractiveTurn(.previous))
+                    let incoming = try XCTUnwrap(reader.children.first { $0 !== reader.currentPage.controller })
+                    reader.updateInteractiveTurn(displacement: 90)
+                    let start = axis == .horizontal ? incoming.view.frame.minX : incoming.view.frame.minY
+                    XCTAssertEqual(start, 90 - (axis == .horizontal ? frame.width : frame.height), accuracy: 0.001)
+                    reader.cancelTransition()
+                    // 介于正文框与整页的完成阈值之间，固定开关不能改变同一笔的去向。
+                    XCTAssertTrue(try reader.beginInteractiveTurn(.next))
+                    reader.updateInteractiveTurn(displacement: axis == .horizontal ? 28 : 44)
+                    reader.endInteractiveTurn(velocity: 0, animated: false)
+                    XCTAssertEqual(reader.currentPage.identity.unitID, "a")
+                }
+            }
+        }
+    }
+
     /// 统一为单像素 sRGB，避免依赖 UIGraphics 的 BGRA／RGBA 布局。
     private func rgb(_ image: CGImage, x: Int, y: Int) throws -> [UInt8] {
         let sample = try XCTUnwrap(image.cropping(to: CGRect(x: x, y: y, width: 1, height: 1)))
@@ -154,6 +183,28 @@ final class ReaderSurfaceMotionTests: XCTestCase {
         context.draw(sample, in: CGRect(x: 0, y: 0, width: 1, height: 1))
         let bytes = try XCTUnwrap(context.makeImage()?.dataProvider?.data) as Data
         return Array(bytes.prefix(3))
+    }
+
+    func testVerticalInkPassesBehindFixedChromeWithoutShorteningTheSheet() throws {
+        for effect in [PageTurnEffect.cover, .slide] {
+            let host = try surface()
+            defer { host.invalidate() }
+            let current = Self.page("a")
+            current.controller.view.backgroundColor = .red
+            let reader = try host.showPaged(page: current, configuration: .init(presentation: .paged(effect: effect, axis: .vertical)))
+            XCTAssertTrue(try reader.beginInteractiveTurn(.next))
+            reader.updateInteractiveTurn(displacement: 90)
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            let image = try XCTUnwrap(UIGraphicsImageRenderer(bounds: host.view.bounds, format: format).image {
+                host.view.layer.render(in: $0.cgContext)
+            }.cgImage)
+            XCTAssertEqual(reader.currentPage.controller.view.frame, CGRect(x: 0, y: -90, width: 350, height: 560))
+            XCTAssertEqual(try rgb(image, x: 200, y: 15), [0, 0, 0])
+            XCTAssertEqual(try rgb(image, x: 200, y: 35), [255, 0, 0])
+            reader.cancelTransition()
+            XCTAssertNil(current.controller.view.superview?.mask)
+        }
     }
 
     func testTransparentCoverRevealsOnlyUncoveredInkAndKeepsWallpaperInPlace() throws {
@@ -171,7 +222,10 @@ final class ReaderSurfaceMotionTests: XCTestCase {
                 let image = try XCTUnwrap(UIGraphicsImageRenderer(bounds: host.view.bounds, format: format).image {
                     host.view.layer.render(in: $0.cgContext)
                 }.cgImage)
-                XCTAssertEqual(try rgb(image, x: 32, y: 90), [0, 255, 0])
+                XCTAssertEqual(try rgb(image, x: 32, y: 85), [0, 255, 0])
+                if axis == .vertical, direction == .previous {
+                    XCTAssertEqual(try rgb(image, x: 32, y: 95), [255, 0, 0])
+                }
                 XCTAssertEqual(try rgb(image, x: 307, y: 490), [255, 0, 0])
                 XCTAssertEqual(reader.paperSnapshotCaptureCount, 0)
                 reader.cancelTransition()
@@ -180,7 +234,63 @@ final class ReaderSurfaceMotionTests: XCTestCase {
         }
     }
 
-    func testFixedCurlUsesOnlyBodyPixelsAndRepositionsWallpaperAfterInsetChange() throws {
+    func testCurlWallpaperStaysInScreenSpaceOnBothSidesOfFold() throws {
+        for axis in [PageTurnAxis.horizontal, .vertical] {
+            let host = try surface()
+            defer { host.invalidate() }
+            let reader = try host.showPaged(page: Self.page("a"), configuration: .init(presentation: .paged(effect: .curl, axis: axis)))
+            let background = try XCTUnwrap(host.backgroundView)
+            let frame = host.view.bounds
+            let horizontal = axis == .horizontal
+            let extent = horizontal ? frame.width : frame.height
+            // 色条横跨整页，包括正文框外。固定主题可以变暗，但不能随曲面平移或镜像。
+            for i in 0..<10 {
+                let start = CGFloat(i) * extent / 10
+                let band = UIView(frame: horizontal
+                    ? CGRect(x: start, y: 0, width: extent / 10, height: frame.height)
+                    : CGRect(x: 0, y: start, width: frame.width, height: extent / 10))
+                band.backgroundColor = i.isMultiple(of: 2) ? .red : .green
+                background.addSubview(band)
+            }
+            for touch in [false, true] {
+                for direction in [PageTurnDirection.next, .previous] {
+                    let origin = direction == .next ? extent - 2 : 2
+                    func point(_ value: CGFloat) -> CGPoint {
+                        horizontal ? CGPoint(x: value, y: frame.midY) : CGPoint(x: frame.midX, y: value)
+                    }
+                    if touch {
+                        XCTAssertTrue(try reader.beginInteractiveTurn(direction, at: point(origin)))
+                        reader.updateInteractiveTurn(to: point(extent * 0.46))
+                    } else {
+                        XCTAssertTrue(try reader.beginInteractiveTurn(direction))
+                        reader.updateInteractiveTurn(displacement: extent * 0.5)
+                    }
+                    let paper = try XCTUnwrap(reader.activePaperView)
+                    let image: CGImage
+                    if touch && PaperCornerMetalRenderer.isSupported {
+                        XCTAssertTrue(paper.usesMetalCornerRendering)
+                        image = try XCTUnwrap(paper.cornerGPUImage()?.cgImage)
+                    } else {
+                        let format = UIGraphicsImageRendererFormat()
+                        format.scale = 1
+                        image = try XCTUnwrap(UIGraphicsImageRenderer(size: frame.size, format: format).image { _ in
+                            paper.draw(paper.bounds)
+                        }.cgImage)
+                    }
+                    for i in 0..<10 {
+                        let p = Int((CGFloat(i) + 0.5) * extent / 10)
+                        let color = try rgb(image, x: horizontal ? p : 6, y: horizontal ? 6 : p)
+                        let channel = i.isMultiple(of: 2) ? 0 : 1
+                        XCTAssertGreaterThan(color[channel], 80, "\(axis) \(direction) \(i): \(color)")
+                        XCTAssertLessThan(color[1 - channel], 12)
+                    }
+                    reader.cancelTransition()
+                }
+            }
+        }
+    }
+
+    func testFixedCurlKeepsFullCanvasAndRepositionsOnlyBodyAfterInsetChange() throws {
         for axis in [PageTurnAxis.horizontal, .vertical] {
             let host = try surface()
             defer { host.invalidate() }
@@ -193,7 +303,7 @@ final class ReaderSurfaceMotionTests: XCTestCase {
                 XCTAssertTrue(try reader.beginInteractiveTurn(direction))
                 reader.updateInteractiveTurn(displacement: axis == .horizontal ? 160 : 240)
                 let paper = try XCTUnwrap(reader.activePaperView)
-                XCTAssertEqual(paper.convert(paper.bounds, to: host.view), before.bodyFrame)
+                XCTAssertEqual(paper.convert(paper.bounds, to: host.view), host.view.bounds)
                 XCTAssertTrue(reader.view.clipsToBounds)
                 XCTAssertNil(host.currentPageFrames())
                 XCTAssertEqual(header.frame, before.headerFrame)
@@ -202,8 +312,9 @@ final class ReaderSurfaceMotionTests: XCTestCase {
                 XCTAssertEqual((header as? UILabel)?.text, "a")
                 for source in [paper.currentSnapshot, paper.targetSnapshot] {
                     let image = try XCTUnwrap(source)
-                    XCTAssertEqual(Double(image.width) / Double(image.height), 320.0 / 480.0, accuracy: 0.003)
-                    XCTAssertEqual(try rgb(image, x: image.width * 17 / 320, y: image.height * 50 / 480), [0, 255, 0])
+                    XCTAssertEqual(Double(image.width) / Double(image.height), 350.0 / 560.0, accuracy: 0.003)
+                    // 页眉和壁纸都不应成为可旋转或拉伸的纸面材料。
+                    XCTAssertEqual(try rgb(image, x: image.width * 32 / 350, y: image.height * 85 / 560), [0, 0, 0])
                 }
                 reader.cancelTransition()
                 XCTAssertEqual(host.currentPageFrames(), before)
@@ -216,9 +327,9 @@ final class ReaderSurfaceMotionTests: XCTestCase {
                 bodyInsets: .init(top: 10, left: 15, bottom: 10, right: 15)))
             XCTAssertEqual(reader.currentPageBinding, binding)
             XCTAssertTrue(try reader.beginInteractiveTurn(.previous))
-            let image = try XCTUnwrap(reader.activePaperView?.currentSnapshot)
-            XCTAssertEqual(try rgb(image, x: image.width * 17 / 320, y: image.height * 25 / 480), [0, 255, 0])
-            XCTAssertEqual(try rgb(image, x: image.width * 17 / 320, y: image.height * 50 / 480), [0, 0, 0])
+            XCTAssertEqual(reader.activePaperView?.bounds.size, host.view.bounds.size)
+            let body = try XCTUnwrap(host.currentBodyController?.viewIfLoaded)
+            XCTAssertEqual(body.convert(body.bounds, to: host.view), CGRect(x: 15, y: 65, width: 320, height: 480))
             reader.cancelTransition()
         }
     }

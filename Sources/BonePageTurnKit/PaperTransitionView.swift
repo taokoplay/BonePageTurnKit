@@ -18,8 +18,8 @@ final class PaperTransitionView: UIView {
     private let readingOrder: ReaderReadingOrder
     private let requestedStripCount: Int
     private let paperColor: UIColor
-    private let cornerPaperColor: UIColor
     private let curlBacksideTextOpacity: CGFloat
+    private var wallpaper: CGImage?
     private var currentImage: CGImage?
     private var targetImage: CGImage?
     private var strips: [PreparedStrip] = []
@@ -275,8 +275,11 @@ final class PaperTransitionView: UIView {
         didReuseTargetSnapshot = cachedTarget != nil
         let backdrop = backdropColor ?? currentView.superview.map(Self.snapshotBackdrop(for:))
             ?? UIColor.systemBackground.resolvedColor(with: currentView.traitCollection)
-        let current = try reused ?? Self.capture(currentView, plan: plan, backdropColor: backdrop, fixedBackground: fixedBackground)
-        let target = try cachedTarget ?? Self.capture(targetView, plan: plan, backdropColor: backdrop, fixedBackground: fixedBackground)
+        let usesCornerMetal = cornerDriven && PaperCornerMetalRenderer.isSupported
+        let fixed = try fixedBackground?.resolve(plan: plan, backdrop: backdrop, needsTexture: usesCornerMetal)
+        wallpaper = fixed?.image
+        let current = try reused ?? Self.capture(currentView, plan: plan, backdropColor: backdrop, transparent: fixed != nil)
+        let target = try cachedTarget ?? Self.capture(targetView, plan: plan, backdropColor: backdrop, transparent: fixed != nil)
         let moving = direction == .next ? current : target
         let landing = direction == .next ? target : current
         let prepared: [PreparedStrip]
@@ -302,10 +305,8 @@ final class PaperTransitionView: UIView {
         self.requestedStripCount = options.stripCount
         self.curlBacksideTextOpacity = effect == .curl && spine != .center && options.showsCurlBacksideText ? 0.52 : 0
         let movingView = direction == .next ? currentView : targetView
-        let base = fixedBackground.map { Self.paperColor(for: $0.view, backdrop: backdrop) } ?? backdrop
-        let movingPaperColor = Self.paperColor(for: movingView, backdrop: base)
-        self.paperColor = movingPaperColor
-        self.cornerPaperColor = movingPaperColor
+        let base = fixedBackground?.view.map { Self.paperColor(for: $0, backdrop: backdrop) } ?? backdrop
+        self.paperColor = Self.paperColor(for: movingView, backdrop: base)
         self.currentImage = current
         self.targetImage = target
         self.strips = prepared
@@ -339,13 +340,13 @@ final class PaperTransitionView: UIView {
                 effectMetalView = display
             }
         }
-        if cornerDriven, PaperCornerMetalRenderer.isSupported {
+        if usesCornerMetal {
             metalRenderer = try PaperCornerMetalRenderer(current: current, target: target, size: size,
-                axis: axis, spread: spine == .center, strips: options.stripCount, paperColor: cornerPaperColor,
+                axis: axis, spread: spine == .center, strips: options.stripCount, paperColor: paperColor,
                 direction: direction, cachedCurrentTexture: reused == nil ? nil : cachedCurrentTexture,
                 cachedTargetTexture: didReuseTargetSnapshot ? cachedTargetTexture : nil,
                 readingOrder: readingOrder, effect: effect, backsideTextOpacity: Float(curlBacksideTextOpacity),
-                defersTextureUpload: defersCornerTextureUpload)
+                defersTextureUpload: defersCornerTextureUpload, wallpaper: fixed?.texture)
             if usesLiveCornerBackdrop { backgroundColor = nil }
         }
     }
@@ -416,6 +417,7 @@ final class PaperTransitionView: UIView {
         metalRenderer = nil
         effectMetalView?.invalidate(); effectMetalView?.removeFromSuperview(); effectMetalView = nil
         effectMetalRenderer = nil
+        wallpaper = nil
         currentImage = nil
         targetImage = nil
         strips.removeAll(keepingCapacity: false)
@@ -451,7 +453,13 @@ final class PaperTransitionView: UIView {
         if metalView == nil { setNeedsDisplay(); return }
         let backdrop = CALayer()
         backdrop.frame = bounds
-        backdrop.contents = currentImage
+        if let wallpaper {
+            backdrop.contents = wallpaper
+            let ink = CALayer()
+            ink.frame = bounds
+            ink.contents = currentImage
+            backdrop.addSublayer(ink)
+        } else { backdrop.contents = currentImage }
         backdrop.isOpaque = true
         layer.insertSublayer(backdrop, at: 0)
         sheetBackdrop = backdrop
@@ -476,6 +484,7 @@ final class PaperTransitionView: UIView {
         context.clip(to: page)
         context.interpolationQuality = .high
         if usesLiveCornerBackdrop || spreadContainer != nil { return }
+        if !drawsMovingSheetOnly || showsSheetBackdrop { drawWallpaper(in: context) }
         if metalView != nil {
             // Metal 子层负责动态纸面；父层仅保留一次静态底图，避免同时运行 CPU 逐帧绘制。
             // 幽灵层不画底图：露出的底页由下方新一笔纸面补齐，本层只保留翻动纸面。
@@ -526,6 +535,7 @@ final class PaperTransitionView: UIView {
             context.setShouldAntialias(false)
             context.clip(to: flatRect)
             // 平面区域保持整图采样，避免窄条带分别缩放导致静止文字失真。
+            drawWallpaper(in: context)
             Self.drawImage(moving, in: page, context: context)
             context.restoreGState()
         }
@@ -542,12 +552,12 @@ final class PaperTransitionView: UIView {
 }
 
 private extension PaperTransitionView {
-    /// - Parameters: points: 纸面多边形。返回闭合路径，空数组生成空路径。
-    static func polygonPath(_ points: [CGPoint]) -> CGPath {
+    /// 需要在屏幕空间裁切时直接变换路径，避免为每个条带另建顶点数组。
+    static func polygonPath(_ points: [CGPoint], transform: CGAffineTransform = .identity) -> CGPath {
         let path = CGMutablePath()
         guard let first = points.first else { return path }
-        path.move(to: first)
-        for point in points.dropFirst() { path.addLine(to: point) }
+        path.move(to: first, transform: transform)
+        for point in points.dropFirst() { path.addLine(to: point, transform: transform) }
         path.closeSubpath()
         return path
     }
@@ -579,16 +589,7 @@ private extension PaperTransitionView {
             context.saveGState(); context.setShouldAntialias(false)
             context.concatenate(patch.transform)
             context.addPath(Self.polygonPath(patch.source)); context.clip()
-            if patch.back, spine == .center {
-                context.saveGState()
-                context.concatenate(axis == .horizontal
-                    ? CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: page.width, ty: 0)
-                    : CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: page.height))
-                Self.drawImage(under, in: page, context: context); context.restoreGState()
-            } else if patch.back {
-                // 纸背是不透明实心纸面；不能把正面正文以半透明方式透印到背面。
-                context.setFillColor(cornerPaperColor.cgColor); context.fill(page)
-            } else { Self.drawImage(front, in: page, context: context) }
+            drawCornerFace(back: patch.back, front: front, under: under, page: page, context: context)
             // 与 Metal 的逐顶点明暗插值一致：拱面背光侧变暗，读出纸张的立体朝向。
             if mesh.shades.indices.contains(patchIndex) {
                 Self.fillLinearShade(points: patch.source, values: mesh.shades[patchIndex], context: context)
@@ -659,24 +660,17 @@ private extension PaperTransitionView {
             }
             context.saveGState()
             context.setShouldAntialias(false)
-            context.concatenate(patch.transform)
-            context.addPath(Self.polygonPath(patch.source)); context.clip()
-            if patch.back, spine == .center {
-                // 目标另一半页先反向映射到材料正面；最终翻到对面时正文恢复正向。
-                context.saveGState()
-                context.concatenate(axis == .horizontal
-                    ? CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: page.width, ty: 0)
-                    : CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: page.height))
-                Self.drawImage(under, in: page, context: context); context.restoreGState()
-            } else if patch.back {
-                context.setFillColor(cornerPaperColor.cgColor); context.fill(page)
-                if curlBacksideTextOpacity > 0 {
-                    context.saveGState()
-                    context.setAlpha(curlBacksideTextOpacity)
-                    Self.drawImage(front, in: page, context: context)
-                    context.restoreGState()
-                }
-            } else { Self.drawImage(front, in: page, context: context) }
+            if wallpaper != nil {
+                // 在投影后的轮廓内先铺原位壁纸，再变换透明正文，不能带着壁纸一起变形。
+                context.addPath(Self.polygonPath(patch.source, transform: patch.transform))
+                context.clip()
+                drawWallpaper(in: context)
+                context.concatenate(patch.transform)
+            } else {
+                context.concatenate(patch.transform)
+                context.addPath(Self.polygonPath(patch.source)); context.clip()
+            }
+            drawCornerFace(back: patch.back, front: front, under: under, page: page, context: context)
             if patch.shade > 0 {
                 context.setFillColor(UIColor.black.withAlphaComponent(patch.shade).cgColor); context.fill(page)
             }
@@ -684,43 +678,25 @@ private extension PaperTransitionView {
         }
     }
 
-    private func drawCurlMaterial(_ drag: PaperCornerDrag, current: CGImage, target: CGImage,
-                                  page: CGRect, context: CGContext) {
-        let front = direction == .next ? current : target
-        let under = direction == .next ? target : current
-        if drag.translation == .zero { Self.drawImage(front, in: page, context: context); return }
-        let crossOffset = axis == .horizontal ? drag.translation.y : drag.translation.x
-        if drag.progress == 1, crossOffset == 0 { Self.drawImage(under, in: page, context: context); return }
-        let patches = PaperCornerCurlGeometry.patches(for: drag, stripCount: requestedStripCount)
-        if spine == .center {
+    /// 只负责已裁切材料的正反面。双页背面取邻页，单页仅仿真可按配置透印正文。
+    func drawCornerFace(back: Bool, front: CGImage, under: CGImage, page: CGRect, context: CGContext) {
+        guard back else {
             Self.drawImage(front, in: page, context: context)
-            context.saveGState(); context.clip(to: drag.page)
-            Self.drawImage(under, in: page, context: context); context.restoreGState()
-        } else { Self.drawImage(under, in: page, context: context) }
-        var shadowPlaced = false
-        for patch in patches {
-            if patch.back, !shadowPlaced {
-                drawCornerContactShadow(patches, drag: drag, context: context)
-                shadowPlaced = true
-            }
-            context.saveGState(); context.setShouldAntialias(false)
-            context.concatenate(patch.transform)
-            context.addPath(Self.polygonPath(patch.source)); context.clip()
-            if patch.back, spine == .center {
-                context.saveGState()
-                context.concatenate(axis == .horizontal
-                    ? CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: page.width, ty: 0)
-                    : CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: page.height))
-                Self.drawImage(under, in: page, context: context); context.restoreGState()
-            } else if patch.back {
-                // 纸背是不透明实心纸面；不能再把正面正文以 52% 透印到背面。
-                context.setFillColor(cornerPaperColor.cgColor); context.fill(page)
-            } else { Self.drawImage(front, in: page, context: context) }
-            if patch.shade > 0 {
-                context.setFillColor(UIColor.black.withAlphaComponent(patch.shade).cgColor); context.fill(page)
-            }
-            context.restoreGState()
+            return
         }
+        if spine == .center {
+            Self.drawImage(under, in: page, context: context, mirrored: true, axis: axis)
+            return
+        }
+        if wallpaper == nil {
+            context.setFillColor(paperColor.cgColor)
+            context.fill(page)
+        }
+        guard curlBacksideTextOpacity > 0 else { return }
+        context.saveGState()
+        context.setAlpha(curlBacksideTextOpacity)
+        Self.drawImage(front, in: page, context: context)
+        context.restoreGState()
     }
 
     /// - Parameters: patches: 当前有序纸面；drag: 抓取状态；context: 软件参考上下文。
@@ -826,6 +802,8 @@ private extension PaperTransitionView {
     }
 }
 
+// MARK: - 页面快照与固定底图
+
 extension PaperTransitionView {
     /// - Parameter container: 盛放真实页面的阅读容器。
     /// - Returns: 阅读容器及其祖先的纯色背景合成结果。
@@ -843,47 +821,66 @@ extension PaperTransitionView {
         return translucent.reversed().reduce(base) { composite($1, over: $0) }
     }
 
-    /// 在阅读器坐标系取同一块壁纸，离屏邻页不依赖其自身的窗口坐标。
+    /// 同一外壳的仿真纸页共享静态主题底图，页眉、页脚和正文均不进入该图。
     @MainActor
-    struct FixedBackground {
-        let view: UIView
-        let origin: CGPoint
+    final class FixedBackground {
+        private struct CacheKey: Equatable {
+            let plan: PaperSnapshotPlan
+            let traits: UITraitCollection
+            let backdrop: UIColor
+        }
 
-        init?(_ background: UIView?, viewport: UIView) {
-            guard let background, !background.isHidden, background.superview != nil else { return nil }
-            view = background
-            let point = background.convert(CGPoint.zero, to: viewport)
-            origin = CGPoint(x: point.x - viewport.bounds.minX, y: point.y - viewport.bounds.minY)
+        private(set) weak var view: UIView?
+        private var cache: (key: CacheKey, image: CGImage, texture: PaperCornerMetalRenderer.TextureSnapshot?)?
+
+        init(view: UIView) { self.view = view }
+
+        func invalidate() { cache = nil }
+
+        func resolve(plan: PaperSnapshotPlan, backdrop: UIColor, needsTexture: Bool) throws
+            -> (image: CGImage, texture: PaperCornerMetalRenderer.TextureSnapshot?) {
+            guard let view, PaperTransitionView.validBounds(view.bounds) else { throw PageTurnError.snapshotUnavailable }
+            let key = CacheKey(plan: plan, traits: view.traitCollection, backdrop: backdrop)
+            if cache?.key != key {
+                view.layoutIfNeeded()
+                let image = try PaperTransitionView.capture(view, plan: plan, backdropColor: backdrop)
+                cache = (key, image, nil)
+            }
+            guard let image = cache?.image else { throw PageTurnError.snapshotUnavailable }
+            if needsTexture, cache?.texture == nil {
+                guard let texture = PaperCornerMetalRenderer.prefetchTexture(image) else { throw PageTurnError.snapshotUnavailable }
+                cache?.texture = texture
+            }
+            return (image, cache?.texture)
         }
     }
 
+    private func drawWallpaper(in context: CGContext) {
+        if let wallpaper { Self.drawImage(wallpaper, in: CGRect(origin: .zero, size: bounds.size), context: context) }
+    }
+
     /// 在确定预算后才分配画布。整数像素尺寸配合 scale=1，避免 UIKit 向上取整突破预算。
-    /// - Parameters: view: 已布局的页面；plan: 预先校验的两图像素计划；backdropColor: 离屏页借用的阅读底色。
+    /// - Parameters: view: 已布局的页面；plan: 像素计划；backdropColor: 离屏页底色；transparent: 由独立壁纸合成时保留透明度。
     /// - Returns: 不含 UIImage 包装的零原点位图。
     /// - Throws: 无法生成与预算计划一致的位图时抛出 snapshotUnavailable。
     static func capture(_ view: UIView, plan: PaperSnapshotPlan, backdropColor: UIColor? = nil,
-                        fixedBackground: FixedBackground? = nil) throws -> CGImage {
+                        transparent: Bool = false) throws -> CGImage {
         let backdrop = backdropColor ?? view.superview.map(snapshotBackdrop(for:))
             ?? UIColor.systemBackground.resolvedColor(with: view.traitCollection)
         let pixelSize = CGSize(width: plan.pixelWidth, height: plan.pixelHeight)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
-        format.opaque = true
+        format.opaque = !transparent
         format.preferredRange = .standard
         let renderer = UIGraphicsImageRenderer(size: pixelSize, format: format)
         let image = renderer.image { output in
             let context = output.cgContext
-            context.setFillColor(backdrop.cgColor)
-            context.fill(CGRect(origin: .zero, size: pixelSize))
+            if !transparent {
+                context.setFillColor(backdrop.cgColor)
+                context.fill(CGRect(origin: .zero, size: pixelSize))
+            }
             // 各轴按整像素画布拟合；误差小于一个像素，不裁掉页面最末行或最末列。
             context.scaleBy(x: pixelSize.width / view.bounds.width, y: pixelSize.height / view.bounds.height)
-            // 直接画入现有正文画布；不抓外壳、装饰或额外的全屏背景图。
-            if let fixedBackground {
-                context.saveGState()
-                context.translateBy(x: fixedBackground.origin.x, y: fixedBackground.origin.y)
-                fixedBackground.view.layer.render(in: context)
-                context.restoreGState()
-            }
             context.translateBy(x: -view.bounds.minX, y: -view.bounds.minY)
             view.layer.render(in: context)
         }
@@ -950,6 +947,7 @@ private extension PaperTransitionView {
         // 相邻投影共享精确边界；关闭几何边缘抗锯齿，保留图像内部的高质量插值。
         context.setShouldAntialias(false)
         context.clip(to: rect)
+        drawWallpaper(in: context)
         let mirrored = geometry.isBackFace && !realBack
         let leading = mirrored ? prepared.trailingFraction : prepared.leadingFraction
         let sampleLength = width * (1 + prepared.leadingFraction + prepared.trailingFraction)
@@ -957,8 +955,10 @@ private extension PaperTransitionView {
             ? CGRect(x: rect.minX - leading * width, y: rect.minY, width: sampleLength, height: rect.height)
             : CGRect(x: rect.minX, y: rect.minY - leading * width, width: rect.width, height: sampleLength)
         if mirrored {
-            context.setFillColor(paperColor.cgColor)
-            context.fill(rect.insetBy(dx: -1, dy: -1))
+            if wallpaper == nil {
+                context.setFillColor(paperColor.cgColor)
+                context.fill(rect.insetBy(dx: -1, dy: -1))
+            }
             let backsideTextOpacity = effect == .curl ? curlBacksideTextOpacity : 0.12
             if backsideTextOpacity > 0 {
                 context.setAlpha(backsideTextOpacity)

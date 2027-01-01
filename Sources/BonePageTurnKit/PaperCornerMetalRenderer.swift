@@ -32,21 +32,31 @@ private final class PaperCornerMetalContext {
     #include <metal_stdlib>
     using namespace metal;
     struct CornerVertex { float2 point; float2 uv; float material; float shade; float2 padding; };
-    struct CornerOutput { float4 position [[position]]; float2 uv; float material [[flat]]; float shade; };
+    struct CornerOutput { float4 position [[position]]; float2 uv; float2 screenUV; float material [[flat]]; float shade; };
     vertex CornerOutput cornerVertex(uint id [[vertex_id]], const device CornerVertex *vertices [[buffer(0)]],
                                      constant float2 &viewport [[buffer(1)]]) {
         CornerVertex v = vertices[id]; CornerOutput out;
+        out.screenUV = v.point / viewport;
         out.position = float4(v.point.x * 2.0 / viewport.x - 1.0, 1.0 - v.point.y * 2.0 / viewport.y, 0, 1);
         out.uv = v.uv; out.material = v.material; out.shade = v.shade; return out;
     }
     fragment float4 cornerFragment(CornerOutput in [[stage_in]], texture2d<float> current [[texture(0)]],
                                    texture2d<float> target [[texture(1)]], constant float4 &paper [[buffer(0)]],
-                                   constant float &backsideTextOpacity [[buffer(1)]]) {
+                                   constant float &backsideTextOpacity [[buffer(1)]],
+                                   texture2d<float> wallpaper [[texture(2)]], constant uint &fixed [[buffer(2)]]) {
         if (in.material > 2.5) { return float4(0, 0, 0, in.shade); }
         // 幽灵收尾层：露出的底页区域写透明，由下方新一笔纸面补齐；纸背与阴影保持不透明。
         if (in.material > 0.5 && in.material < 1.5 && paper.a < 0.5) { return float4(0, 0, 0, 0); }
         constexpr sampler imageSampler(coord::normalized, address::clamp_to_edge, filter::linear);
         float4 color;
+        if (fixed != 0) {
+            // 前后页和纸背只投影正文。壁纸始终按屏幕位置采样，覆盖下层文字。
+            float3 base = wallpaper.sample(imageSampler, in.screenUV).rgb;
+            float4 ink = in.material > 0.5 && in.material < 1.5
+                ? target.sample(imageSampler, in.uv) : current.sample(imageSampler, in.uv);
+            if (in.material > 1.5) { ink *= backsideTextOpacity; }
+            return float4((ink.rgb + base * (1.0 - ink.a)) * (1.0 - in.shade), 1);
+        }
         if (in.material > 1.5) {
             color = paper;
             if (backsideTextOpacity > 0.0) {
@@ -130,6 +140,7 @@ final class PaperCornerMetalRenderer {
     private let context: PaperCornerMetalContext
     private var current: MTLTexture?
     private var target: MTLTexture?
+    private var wallpaper: MTLTexture?
     private let size: CGSize
     fileprivate let axis: PageTurnAxis
     fileprivate let direction: PageTurnDirection
@@ -189,7 +200,7 @@ final class PaperCornerMetalRenderer {
          spread: Bool, strips: Int, paperColor: UIColor, direction: PageTurnDirection = .next,
          cachedCurrentTexture: TextureSnapshot? = nil, cachedTargetTexture: TextureSnapshot? = nil,
          readingOrder: ReaderReadingOrder = .leftToRight, effect: PageTurnEffect = .curl,
-         backsideTextOpacity: Float = 0, defersTextureUpload: Bool = false) throws {
+         backsideTextOpacity: Float = 0, defersTextureUpload: Bool = false, wallpaper: TextureSnapshot? = nil) throws {
         context = try PaperCornerMetalContext.shared.get()
         self.size = size; self.axis = axis; self.direction = direction; self.spread = spread
         spreadCurlAxis = spread && effect == .curl ? axis : nil
@@ -197,6 +208,7 @@ final class PaperCornerMetalRenderer {
         self.strips = effect == .arch ? min(64, strips) : strips
         self.readingOrder = readingOrder
         self.backsideTextOpacity = backsideTextOpacity
+        self.wallpaper = wallpaper?.texture
         maximumVertices = effect == .arch ? 32_768 : 8_192
         let rgb = paperColor.cgColor.converted(to: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(), intent: .defaultIntent, options: nil)
         let components = rgb?.components ?? [1, 1, 1, 1]
@@ -329,6 +341,7 @@ final class PaperCornerMetalRenderer {
     /// 失效时停止接收新帧；已提交命令自行持有其 GPU 资源直至执行结束。无参数及返回值。
     func invalidate() {
         deferredTextures = nil
+        wallpaper = nil
         current = nil; target = nil; targetPageSnapshot = nil; slots.removeAll(); vertices.removeAll(keepingCapacity: false)
     }
 
@@ -406,6 +419,9 @@ final class PaperCornerMetalRenderer {
             encoder.setFragmentBytes(&paper, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
             encoder.setFragmentBytes(&backsideTextOpacity, length: MemoryLayout<Float>.stride, index: 1)
             encoder.setFragmentTexture(current, index: 0); encoder.setFragmentTexture(target, index: 1)
+            var fixed: UInt32 = wallpaper == nil ? 0 : 1
+            encoder.setFragmentBytes(&fixed, length: MemoryLayout<UInt32>.stride, index: 2)
+            encoder.setFragmentTexture(wallpaper ?? current, index: 2)
             encoder.setCullMode(.none)
             if !range.isEmpty { encoder.drawPrimitives(type: .triangle, vertexStart: range.lowerBound, vertexCount: range.count) }
             encoder.endEncoding()

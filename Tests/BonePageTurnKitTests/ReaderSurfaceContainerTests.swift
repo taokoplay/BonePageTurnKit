@@ -194,6 +194,7 @@ final class ReaderSurfaceContainerTests: XCTestCase {
                     let layout = try XCTUnwrap(surface.layout)
                     XCTAssertEqual(pager.configuration.presentation, .paged(effect: effect, axis: axis))
                     XCTAssertEqual(layout.bodyFrame, try metrics.layout(in: surface.view.bounds).bodyFrame)
+                    XCTAssertEqual(layout.rendererFrame, surface.view.bounds)
                     XCTAssertEqual(pager.view.convert(pager.view.bounds, to: surface.view), layout.rendererFrame)
                     let body = try XCTUnwrap(surface.currentBodyController?.viewIfLoaded)
                     XCTAssertEqual(body.convert(body.bounds, to: surface.view), layout.bodyFrame)
@@ -227,6 +228,8 @@ final class ReaderSurfaceContainerTests: XCTestCase {
         surface.view.setNeedsLayout(); surface.view.layoutIfNeeded()
         continuous.view.setNeedsLayout(); continuous.view.layoutIfNeeded()
         let layout = try XCTUnwrap(surface.layout)
+        XCTAssertEqual(layout.rendererFrame, layout.bodyFrame)
+        XCTAssertEqual(continuous.view.convert(continuous.view.bounds, to: surface.view), layout.bodyFrame)
         XCTAssertEqual(continuous.scrollView.bounds.size, layout.bodyFrame.size)
         let header = try XCTUnwrap(surface.headerView)
         let footer = try XCTUnwrap(surface.footerView)
@@ -238,6 +241,14 @@ final class ReaderSurfaceContainerTests: XCTestCase {
         XCTAssertEqual((header as? UILabel)?.text, "页眉 block-2")
         XCTAssertEqual(continuous.window.items.map(\.extent), Array(repeating: 150, count: 8))
         XCTAssertEqual(surface.currentPageFrames(), layout)
+        let pager = try show(surface, axis: .vertical, effect: .cover)
+        XCTAssertEqual(surface.layout?.rendererFrame, surface.view.bounds)
+        XCTAssertEqual(pager.view.convert(pager.view.bounds, to: surface.view), surface.view.bounds)
+        XCTAssertEqual(surface.layout?.bodyFrame, layout.bodyFrame)
+        let again = try surface.showContinuous(window: ContinuousWindow(items: items), provider: provider)
+        again.view.layoutIfNeeded()
+        XCTAssertEqual(surface.layout, layout)
+        XCTAssertEqual(again.scrollView.bounds.size, layout.bodyFrame.size)
     }
 
     func testGeometryConvertsIntoHostCoordinatesAndSupportsHiddenChrome() throws {

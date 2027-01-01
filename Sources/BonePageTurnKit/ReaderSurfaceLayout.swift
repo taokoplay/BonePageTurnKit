@@ -3,7 +3,7 @@ import Foundation
 import CoreGraphics
 #endif
 
-/// 阅读外壳中随翻页运动的范围；各模式共享正文和装饰的布局坐标。
+/// 决定哪些图层随页运动，不改变分页画布、手势行程或正文排版。
 public enum ReaderSurfaceMotion: Sendable, Equatable {
     /// 仅正文运动，页眉、页脚和背景固定。
     case contentOnly
@@ -11,6 +11,9 @@ public enum ReaderSurfaceMotion: Sendable, Equatable {
     case contentAndChrome
     /// 整页运动，包括背景。
     case wholePage
+
+    var keepsChromeFixed: Bool { self == .contentOnly }
+    var keepsBackgroundFixed: Bool { self != .wholePage }
 }
 
 /// 阅读外壳的输入、展示和交互错误，由几何模型及宿主容器共用。
@@ -59,6 +62,7 @@ public struct ReaderSurfaceMetrics: Sendable, Equatable {
 public struct ReaderSurfaceLayout: Sendable, Equatable {
     public let backgroundFrame: CGRect
     public let readingFrame: CGRect
+    /// 分页使用整个外壳 bounds，只有连续滚动使用正文视口。
     public let rendererFrame: CGRect
     public let bodyFrame: CGRect
     public let headerFrame: CGRect?
@@ -78,10 +82,24 @@ public struct ReaderSurfaceLayout: Sendable, Equatable {
         self.footerFrame = footerFrame
         self.motion = motion
     }
+
+    /// 复用已排好的正文和装饰，只切换渲染视口。连续模式的锚点与补屏按正文框计算。
+    internal func pagedViewport(motion: ReaderSurfaceMotion) -> ReaderSurfaceLayout {
+        withViewport(backgroundFrame, motion: motion)
+    }
+
+    internal var continuousViewport: ReaderSurfaceLayout {
+        withViewport(bodyFrame, motion: .contentOnly)
+    }
+
+    private func withViewport(_ frame: CGRect, motion: ReaderSurfaceMotion) -> ReaderSurfaceLayout {
+        .init(backgroundFrame: backgroundFrame, readingFrame: readingFrame, rendererFrame: frame,
+              bodyFrame: bodyFrame, headerFrame: headerFrame, footerFrame: footerFrame, motion: motion)
+    }
 }
 
 public extension ReaderSurfaceMetrics {
-    /// - Parameters: bounds: 背景完整边界；readingFrame: 宿主提供的阅读区域，默认等于 bounds，必须完整位于其中；motion: 随翻页运动的范围。
+    /// - Parameters: bounds: 分页的完整画布；readingFrame: 可排版区域，默认等于 bounds，必须完整位于其中；motion: 随页运动的图层。
     /// - Returns: 保留原点和小数精度的布局；可用空间不足时逐步钳制，启用的装饰仍保留零高度槽位。
     /// - Throws: `ReaderSurfaceError.invalidMetrics`、`invalidBounds` 或 `invalidReadingFrame`。
     func layout(in bounds: CGRect, readingFrame: CGRect? = nil,
@@ -113,13 +131,7 @@ public extension ReaderSurfaceMetrics {
         let body = CGRect(x: horizontal.origin, y: vertical.origin,
                           width: horizontal.length, height: vertical.length)
 
-        let renderer: CGRect
-        switch motion {
-        case .contentOnly: renderer = body
-        case .contentAndChrome: renderer = reading
-        case .wholePage: renderer = bounds
-        }
-        return ReaderSurfaceLayout(backgroundFrame: bounds, readingFrame: reading, rendererFrame: renderer,
+        return ReaderSurfaceLayout(backgroundFrame: bounds, readingFrame: reading, rendererFrame: bounds,
                                    bodyFrame: body, headerFrame: headerFrame, footerFrame: footerFrame, motion: motion)
     }
 }

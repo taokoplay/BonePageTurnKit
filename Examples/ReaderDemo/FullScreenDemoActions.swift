@@ -110,13 +110,14 @@ extension FullScreenReaderDemoViewController {
     }
 
     private func previewTurn() {
-        guard let paged = scene?.paged else { showNotice("连续模式没有分页预览事务"); return }
+        guard let scene, let paged = scene.paged else { showNotice("连续模式没有分页预览事务"); return }
         do {
-            if try paged.beginInteractiveTurn(.next) {
-                let extent = settings.axis == "horizontal" ? paged.view.bounds.width : paged.view.bounds.height
-                paged.updateInteractiveTurn(displacement: extent * 0.5)
-                showNotice("已停在半翻状态，可完成、取消或提交回填")
-            }
+            guard try paged.beginInteractiveTurn(.next) else { return }
+            scene.isPreviewingHalfTurn = true
+            let bounds = paged.view.bounds
+            let extent = scene.settings.sdkAxis == .horizontal ? bounds.width : bounds.height
+            paged.updateInteractiveTurn(displacement: extent * 0.5)
+            showNotice("已停在半翻状态，可完成、取消或提交回填")
         } catch { showNotice("无法预览：\(error)") }
     }
 

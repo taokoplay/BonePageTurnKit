@@ -783,16 +783,24 @@ final class FullScreenDemoUITests: XCTestCase {
                 XCTAssertTrue(fixed.isEnabled)
                 fixed.tap()
                 app.buttons["mode-apply"].tap()
-                wait { !app.scrollViews["reader-mode-picker"].exists }
-                let edge = axis == "横向" ? CGVector(dx: 0.5, dy: 0.1) : CGVector(dx: 0.02, dy: 0.5)
-                app.otherElements["fullscreen-reader-canvas"].coordinate(withNormalizedOffset: edge).tap()
+                wait { !app.scrollViews["reader-mode-picker"].exists && !app.staticTexts["reader-state"].exists }
+                let canvas = app.otherElements["fullscreen-reader-canvas"]
+                let pager = app.otherElements["reader-paged"]
+                XCTAssertTrue(pager.waitForExistence(timeout: 5))
+                XCTAssertEqual(pager.frame, canvas.frame, "固定装饰不得缩小翻页区域")
+                let edge = axis == "横向"
+                    ? CGVector(dx: header.frame.midX, dy: header.frame.midY)
+                    : CGVector(dx: canvas.frame.minX + 10, dy: canvas.frame.midY)
+                app.coordinate(withNormalizedOffset: .zero).withOffset(edge).tap()
                 XCTAssertTrue(app.staticTexts["reader-state"].waitForExistence(timeout: 8))
                 XCTAssertEqual(app.staticTexts["reader-state"].label, axis + name)
                 XCTAssertEqual(position.value as? String, initial)
                 XCTAssertTrue(header.exists && footer.exists)
                 let top = header.frame, bottom = footer.frame, page = footer.label
                 action("半翻预览 50%", button: "reader-debug", app: app)
-                wait { app.staticTexts["reader-notice"].label.contains("已停在半翻状态") }
+                let notice = app.staticTexts["reader-notice"]
+                XCTAssertTrue(notice.waitForExistence(timeout: 8))
+                XCTAssertTrue(notice.label.contains("已停在半翻状态"), notice.label)
                 XCTAssertEqual(header.frame, top)
                 XCTAssertEqual(footer.frame, bottom)
                 XCTAssertEqual(footer.label, page)
@@ -801,7 +809,8 @@ final class FullScreenDemoUITests: XCTestCase {
                 XCTAssertEqual(header.frame, top)
                 XCTAssertEqual(footer.frame, bottom)
                 capture(app, "固定-\(axis)\(name)-半翻")
-                app.otherElements["fullscreen-reader-canvas"].coordinate(withNormalizedOffset: edge).tap()
+                XCTAssertEqual(pager.frame, canvas.frame)
+                app.coordinate(withNormalizedOffset: .zero).withOffset(edge).tap()
                 XCTAssertTrue(app.staticTexts["reader-state"].waitForExistence(timeout: 8))
                 action("取消当前翻页", button: "reader-debug", app: app)
                 XCTAssertEqual(position.value as? String, initial)

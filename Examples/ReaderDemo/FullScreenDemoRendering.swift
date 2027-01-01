@@ -287,7 +287,9 @@ extension FullScreenReaderDemoViewController {
                     scene.focusedUnit = paged.visiblePageIdentities.compactMap { Int($0.unitID) }.first ?? scene.focusedUnit
                 } else { scene.focusedUnit = Int(paged.currentPage.identity.unitID) ?? scene.focusedUnit }
                 scene.lastEvent = "翻页已提交"; self.savePosition()
-            case .didSettle(_, let completed): scene.lastEvent = completed ? "翻页完成" : "翻页已取消"
+            case .didSettle(_, let completed):
+                scene.isPreviewingHalfTurn = false
+                scene.lastEvent = completed ? "翻页完成" : "翻页已取消"
             }
             self.updateStatus()
         }

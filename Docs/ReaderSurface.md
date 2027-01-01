@@ -13,7 +13,7 @@
 | `bodyFrame` | 扣除页眉页脚、间距及正文四边内边距后的正文区域 |
 | `headerFrame` | 页眉槽位，headerHeight 为 0 时 nil |
 | `footerFrame` | 页脚槽位，footerHeight 为 0 时 nil |
-| `rendererFrame` | 实际翻页／滚动容器区域，由移动策略决定 |
+| `rendererFrame` | 分页始终为整个 `bounds`；连续滚动为 `bodyFrame` |
 
 `onLayoutChange` 在主队列合并交付最新的稳定布局，支持在通知内创建展示页。尺寸、安全区、系统保留区域或 `updateMetrics` 改变布局时会再次通知；没有变化不重复交付。用 `layout(in: host.view)` 将全部矩形转换到指定宿主视图坐标，nil 目标表示窗口坐标。
 
@@ -41,15 +41,15 @@ let bodySize = layout.bodyFrame.size
 
 ## 三档移动策略
 
-| `ReaderSurfaceMotion` | 正文 | 页眉／页脚 | 阅读主题背景 | rendererFrame |
+| `ReaderSurfaceMotion` | 正文 | 页眉／页脚 | 阅读主题背景 | 分页 rendererFrame |
 | --- | --- | --- | --- | --- |
-| `.contentOnly` | 随页移动 | 固定在外壳 | 固定全幅 | bodyFrame |
-| `.contentAndChrome` | 随页移动 | 随页移动 | 固定全幅 | readingFrame |
+| `.contentOnly` | 随页移动 | 固定在外壳 | 固定全幅 | backgroundFrame |
+| `.contentAndChrome` | 随页移动 | 随页移动 | 固定全幅 | backgroundFrame |
 | `.wholePage` | 随页移动 | 随页移动 | 每页背景一起移动 | backgroundFrame |
 
 正文中的段落底色、CSS 背景、附件和图片仍属于正文。阅读主题壁纸由 `makeBackground` 提供，不能把正文背景也移到外壳。组件保证自己的中间容器透明；宿主提供的正文或块视图若绘制了不透明底色，会按宿主绘制结果遮住后方壁纸。
 
-三档共享同一个稳定正文与装饰布局，只改变翻页容器及装饰所属层。固定背景始终覆盖外壳完整 bounds，随动背景每页各自拥有一个视图；任何模式都有 `backgroundColor` 作为全幅兜底，不会把正文留白当成白色默认底板。
+三档只改变图层归属，不改变翻页尺寸。安全区、装饰和边距只影响排版。手势起点、点击分区、位移归一化、松手阈值、阴影、卷面与连翻均按整页计算。即使正文留有边距，翻页仍从外壳边缘开始。仅在 `showContinuous` 安装成功后才将滚动视口限制到正文框；切回分页恢复全幅。
 
 `motion` 初始值默认 `.contentOnly`。原 `showPaged(page:configuration:)` 使用当前范围；新增重载允许在同一外壳安装新范围。切换时宿主传入同一源位置对应的**未挂载**正文，不能重复交付正在展示的控制器。SDK 保留同一视口的正文矩形，重新安装 renderer、更新绑定，不虚构 `didCommit`。旧事务如在进行中，会通知取消。宿主负责保存每种效果的偏好和语义锚点。
 
@@ -68,7 +68,7 @@ let paged = try surface.showPaged(page: currentBody, configuration: configuratio
 
 查询会抛出配置本身的校验错误；合法双页或连续配置返回空数组，因为不由该单页接口安装。安装不支持的运动范围抛 `ReaderSurfaceError.unsupportedPresentation`，不替换旧页面。查询不承诺设备支持 Metal 或当前可以开始翻页。
 
-固定覆盖使用[真实页面与反向遮罩](CoverRendering.md)，不会透出底页正文。固定仿真的纸面和快照只占正文矩形；静态主题壁纸在两张正文快照中按相同位置取样，不抓页眉页脚。纯色兜底由 `backgroundColor` 提供，建议与主题纸色一致。更换主题图时重新安装展示以丢弃上一主题的预取结果。手势与点击坐标相对 `paged.view`，从宿主传入时使用 UIKit `convert`，不必旋转视图。
+固定覆盖使用[真实页面与反向遮罩](CoverRendering.md)。固定仿真的前后页为整页画布，快照不包含固定页眉页脚。有自定义主题时，透明正文按纸面坐标映射，静态壁纸单独按屏幕坐标合成，同一外壳的多张纸共用一份底图。尺寸或外观改变、内存告警与退出会使缓存失效；更换壁纸内容时请重新安装展示。点击坐标相对 `paged.view`，从宿主传入时使用 UIKit `convert`，不手工扣除边距。
 
 ## 固定／随动装饰工厂
 

@@ -27,8 +27,14 @@ final class FullScreenDemoScene: ContinuousContentProvider {
     var replacementTicket: PageReplacementTicket?
     var automaticStarted = false
     var lastEvent = "页面已准备"
+    var isPreviewingHalfTurn = false
     var paged: PagedReaderViewController? { surface?.pagedReader ?? container?.pagedReader }
     var continuous: ContinuousReaderViewController? { surface?.continuousReader }
+
+    /// 普通仿真收尾仍允许接续翻页；手动停在半翻预览时，点击只控制菜单。
+    var usesMenuOnlyTaps: Bool {
+        exitToken != nil || isPreviewingHalfTurn || (settings.effect != "curl" && paged?.isTransitioning == true)
+    }
 
     /// - Parameters: settings: 不变配置；factory: 样本来源；layout: 当前单双页；surface: 单页/连续外壳；container: 双页容器；focus: 当前展示单元。
     init(settings: FullScreenDemoSettings, factory: FullScreenDemoContentFactory, layout: ReaderPageLayout,
@@ -353,8 +359,9 @@ final class FullScreenReaderDemoViewController: UIViewController, UIGestureRecog
     /// 点击在正文中切换菜单；开启分区翻页时保留中央区域作为菜单入口。
     @objc func handleCanvasTap(_ gesture: UITapGestureRecognizer) {
         guard gesture.state == .ended, settings.tapsEnabled, let scene else { return }
-        if scene.exitToken != nil || (settings.effect != "curl" && scene.paged?.isTransitioning == true) {
-            setControlsVisible(!controlsVisible); return
+        if scene.usesMenuOnlyTaps {
+            setControlsVisible(!controlsVisible)
+            return
         }
         let point = gesture.location(in: readerMount)
         if scene.layout == .spread, let spread = scene.paged?.currentPage.controller as? PageSpreadViewController {
@@ -394,12 +401,11 @@ final class FullScreenReaderDemoViewController: UIViewController, UIGestureRecog
             if let scroll = candidate as? UIScrollView, scroll.isScrollEnabled { insideScrollableBody = true }
             ancestor = candidate.superview
         }
-        if scene?.exitToken != nil || (settings.effect != "curl" && scene?.paged?.isTransitioning == true) {
-            canvasTapOwner = .host; return settings.tapsEnabled
+        // 文字和可滚动正文由宿主接管轻点，选区与控件优先级不变。
+        if scene?.usesMenuOnlyTaps == true || insideTextBody || (scene?.paged != nil && insideScrollableBody) {
+            canvasTapOwner = .host
+            return settings.tapsEnabled
         }
-        // 固定文字的菜单点击与 TextKit 同时识别，选区优先；正文不承担内部滚动。
-        if insideTextBody { canvasTapOwner = .host; return settings.tapsEnabled }
-        if scene?.paged != nil, insideScrollableBody { canvasTapOwner = .host; return settings.tapsEnabled }
         if let active = scene?.paged?.view ?? scene?.continuous?.view,
            active.convert(active.bounds, to: readerMount).contains(touch.location(in: readerMount)) {
             canvasTapOwner = .sdk; return false

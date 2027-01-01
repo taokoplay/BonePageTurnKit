@@ -35,6 +35,16 @@ public struct ReaderSurfaceDecorationViews {
 
     internal var all: [UIView] { [background, header, footer].compactMap { $0 } }
 
+    /// 固定装饰使用外壳坐标，随页装饰使用渲染视口的局部坐标。
+    func apply(_ layout: ReaderSurfaceLayout, relativeTo origin: CGPoint = .zero) {
+        func local(_ frame: CGRect) -> CGRect { frame.offsetBy(dx: -origin.x, dy: -origin.y) }
+        background?.frame = local(layout.backgroundFrame)
+        for (view, frame) in [(header, layout.headerFrame), (footer, layout.footerFrame)] {
+            view?.isHidden = frame == nil
+            if let frame { view?.frame = local(frame) }
+        }
+    }
+
     /// - Parameter excluding: 不能作为装饰的正文根视图。
     /// - Throws: 已被挂载、重复、正文自身或其子视图。
     internal func validate(excluding root: UIView? = nil) throws {
@@ -87,6 +97,11 @@ final class ReaderSurfacePageViewController: UIViewController {
     private let canvasColor: UIColor
     private let bodyClip = UIView()
 
+    /// 首屏、邻页和原位回填都沿用宿主提供的身份与阅读信息。
+    var wrappedPage: PageContent {
+        .init(identity: bodyPage.identity, controller: self, readingInfo: bodyPage.readingInfo)
+    }
+
     /// - Parameters: body: 宿主正文；decorations: 本页随动装饰；layout: 当前稳定布局；canvasColor: 整页底色。
     /// - Throws: 正文归属或装饰无效。
     init(body: PageContent, decorations: ReaderSurfaceDecorationViews, layout: ReaderSurfaceLayout,
@@ -109,7 +124,7 @@ final class ReaderSurfacePageViewController: UIViewController {
 
     override func loadView() {
         let root = UIView()
-        root.backgroundColor = surfaceLayout.motion == .wholePage ? canvasColor : .clear
+        root.backgroundColor = surfaceLayout.motion.keepsBackgroundFixed ? .clear : canvasColor
         root.clipsToBounds = true
         bodyClip.backgroundColor = .clear
         bodyClip.clipsToBounds = true
@@ -153,13 +168,28 @@ final class ReaderSurfacePageViewController: UIViewController {
         surfaceLayout = layout
         guard isViewLoaded else { return }
         let origin = layout.rendererFrame.origin
-        func local(_ frame: CGRect) -> CGRect { frame.offsetBy(dx: -origin.x, dy: -origin.y) }
-        bodyClip.frame = local(layout.bodyFrame)
+        bodyClip.frame = layout.bodyFrame.offsetBy(dx: -origin.x, dy: -origin.y)
         bodyPage.controller.viewIfLoaded?.frame = bodyClip.bounds
-        if let background = decorations.background { background.frame = local(layout.backgroundFrame) }
-        for (chrome, frame) in [(decorations.header, layout.headerFrame), (decorations.footer, layout.footerFrame)] {
-            chrome?.isHidden = frame == nil
-            if let frame { chrome?.frame = local(frame) }
+        decorations.apply(layout, relativeTo: origin)
+    }
+
+    /// 纵向移动时只遮住穿过固定装饰的正文。遮罩和页面反向等距移动，
+    /// 不影响纸张本身的高度、圆角、阴影或手势范围。
+    func alignFixedChrome(pageOffset: CGFloat, turning: Bool) {
+        let layout = surfaceLayout
+        guard turning, layout.motion.keepsChromeFixed,
+              layout.headerFrame != nil || layout.footerFrame != nil else {
+            bodyClip.mask = nil
+            return
+        }
+        let top = layout.headerFrame?.maxY ?? layout.backgroundFrame.minY
+        let bottom = layout.footerFrame?.minY ?? layout.backgroundFrame.maxY
+        let mask = bodyClip.mask ?? UIView()
+        mask.frame = CGRect(x: 0, y: top - layout.bodyFrame.minY - pageOffset,
+                            width: bodyClip.bounds.width, height: max(0, bottom - top))
+        if bodyClip.mask == nil {
+            mask.backgroundColor = .black
+            bodyClip.mask = mask
         }
     }
 

@@ -6,19 +6,18 @@ import XCTest
 @testable import BonePageTurnKit
 
 final class ReaderSurfaceLayoutTests: XCTestCase {
-    /// 无参数及返回值；三档运动范围只切换渲染区域，正文和装饰保留相同的小数坐标。
-    func testMotionOnlyChangesRendererFrame() throws {
+    /// 固定的是装饰与壁纸，三档运动策略的分页画布和排版几何完全一致。
+    func testMotionKeepsFullPageCanvasAndBodyGeometry() throws {
         let bounds = CGRect(x: -2.5, y: -10.75, width: 430.5, height: 800.25)
         let reading = CGRect(x: 13.5, y: 27.25, width: 350.5, height: 700.5)
         let metrics = ReaderSurfaceMetrics(headerHeight: 50.25, footerHeight: 30.5,
                                            headerGap: 7.75, footerGap: 11.25,
                                            bodyInsets: .init(top: 13.5, left: 17.25, bottom: 19.75, right: 23.5))
         let body = CGRect(x: 30.75, y: 98.75, width: 309.75, height: 567.5)
-        for (motion, renderer) in [(ReaderSurfaceMotion.contentOnly, body),
-                                   (.contentAndChrome, reading), (.wholePage, bounds)] {
+        for motion in [ReaderSurfaceMotion.contentOnly, .contentAndChrome, .wholePage] {
             let layout = try metrics.layout(in: bounds, readingFrame: reading, motion: motion)
             XCTAssertEqual(layout.motion, motion)
-            XCTAssertEqual(layout.rendererFrame, renderer)
+            XCTAssertEqual(layout.rendererFrame, bounds)
             XCTAssertEqual(layout.bodyFrame, body)
             XCTAssertEqual(layout.headerFrame, CGRect(x: 13.5, y: 27.25, width: 350.5, height: 50.25))
             XCTAssertEqual(layout.footerFrame, CGRect(x: 13.5, y: 697.25, width: 350.5, height: 30.5))
@@ -35,7 +34,7 @@ final class ReaderSurfaceLayoutTests: XCTestCase {
         XCTAssertEqual(layout.headerFrame, CGRect(x: 4, y: 8, width: 300, height: 20))
         XCTAssertEqual(layout.footerFrame, CGRect(x: 4, y: 378, width: 300, height: 30))
         XCTAssertEqual(layout.bodyFrame, CGRect(x: 7, y: 37, width: 284, height: 325))
-        XCTAssertEqual(layout.rendererFrame, layout.bodyFrame)
+        XCTAssertEqual(layout.rendererFrame, bounds)
         assertContained(layout, in: bounds, reading: bounds)
     }
 
@@ -87,7 +86,7 @@ final class ReaderSurfaceLayoutTests: XCTestCase {
             XCTAssertEqual(layout.bodyFrame, reading)
             XCTAssertNil(layout.headerFrame)
             XCTAssertNil(layout.footerFrame)
-            XCTAssertEqual(layout.rendererFrame, motion == .wholePage ? bounds : reading)
+            XCTAssertEqual(layout.rendererFrame, bounds)
             assertContained(layout, in: bounds, reading: reading)
         }
     }
@@ -294,7 +293,7 @@ final class ReaderSurfaceLayoutTests: XCTestCase {
                 XCTAssertEqual(layout.bodyFrame, base.bodyFrame)
                 XCTAssertEqual(layout.headerFrame, base.headerFrame)
                 XCTAssertEqual(layout.footerFrame, base.footerFrame)
-                XCTAssertEqual(layout.rendererFrame, motion == .contentOnly ? layout.bodyFrame : bounds)
+                XCTAssertEqual(layout.rendererFrame, bounds)
                 assertContained(layout, in: bounds, reading: bounds)
             }
         }

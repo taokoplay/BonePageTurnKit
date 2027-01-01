@@ -1,7 +1,7 @@
 #if canImport(UIKit)
 import UIKit
 
-/// 阅读页面外壳：全幅背景、固定／随动页眉页脚及独立正文视口。正文解析和业务装饰仍由宿主提供。
+/// 全幅分页画布与独立正文布局；装饰和主题可固定在外壳，也可随页运动。
 @MainActor
 public final class ReaderSurfaceViewController: UIViewController {
     public private(set) var motion: ReaderSurfaceMotion
@@ -17,9 +17,9 @@ public final class ReaderSurfaceViewController: UIViewController {
     public var pagedReader: PagedReaderViewController? { container.pagedReader }
     public var continuousReader: ContinuousReaderViewController? { container.continuousReader }
     public var currentBodyController: UIViewController? { currentPage?.bodyPage.controller }
-    public var headerView: UIView? { motion == .contentOnly ? fixedViews.header : currentPage?.decorations.header }
-    public var footerView: UIView? { motion == .contentOnly ? fixedViews.footer : currentPage?.decorations.footer }
-    public var backgroundView: UIView? { motion == .wholePage ? currentPage?.decorations.background : fixedViews.background }
+    public var headerView: UIView? { motion.keepsChromeFixed ? fixedViews.header : currentPage?.decorations.header }
+    public var footerView: UIView? { motion.keepsChromeFixed ? fixedViews.footer : currentPage?.decorations.footer }
+    public var backgroundView: UIView? { motion.keepsBackgroundFixed ? fixedViews.background : currentPage?.decorations.background }
     /// 布局在主队列合并后通知，单位为 point，坐标系是 surface.view；不是每帧动画位置。
     public var onLayoutChange: ((ReaderSurfaceLayout) -> Void)? {
         didSet { lastPublishedLayout = nil; scheduleLayoutNotification() }
@@ -149,11 +149,11 @@ public final class ReaderSurfaceViewController: UIViewController {
         func moving(_ frame: CGRect) -> CGRect {
             sourceLayer.convert(frame.offsetBy(dx: -offset.x, dy: -offset.y), to: targetLayer)
         }
-        return .init(backgroundFrame: motion == .wholePage ? moving(layout.backgroundFrame) : fixed(layout.backgroundFrame),
+        func chrome(_ frame: CGRect) -> CGRect { motion.keepsChromeFixed ? fixed(frame) : moving(frame) }
+        return .init(backgroundFrame: motion.keepsBackgroundFixed ? fixed(layout.backgroundFrame) : moving(layout.backgroundFrame),
                      readingFrame: fixed(layout.readingFrame), rendererFrame: moving(layout.rendererFrame),
                      bodyFrame: moving(layout.bodyFrame),
-                     headerFrame: layout.headerFrame.map { motion == .contentOnly ? fixed($0) : moving($0) },
-                     footerFrame: layout.footerFrame.map { motion == .contentOnly ? fixed($0) : moving($0) }, motion: motion)
+                     headerFrame: layout.headerFrame.map(chrome), footerFrame: layout.footerFrame.map(chrome), motion: motion)
     }
 
     /// - Parameter configuration: 待安装的分页配置。只查询组合能力，不创建视图或判断当前设备的动画条件。
@@ -188,45 +188,22 @@ public final class ReaderSurfaceViewController: UIViewController {
         guard try Self.supportedMotions(for: configuration).contains(proposed) else {
             throw ReaderSurfaceError.unsupportedPresentation
         }
-        loadViewIfNeeded()
-        refreshLayout()
-        guard failedEnvironment == nil, let previous = layout else { throw ReaderSurfaceError.invalidBounds }
-        let candidate = try metrics.layout(in: previous.backgroundFrame, readingFrame: previous.readingFrame, motion: proposed)
+        let previous = try installationLayout()
+        let candidate = previous.pagedViewport(motion: proposed)
         operating = true
         defer { operating = false; scheduleLayoutNotification() }
         let context = ReaderSurfaceContext(identity: body.identity, readingInfo: body.readingInfo)
         let fixed = try makeFixed(context: context, motion: proposed)
         let wrapped = try wrap(body, layout: candidate)
-        var installed = false
-        defer {
-            if !installed { wrapped.detachContents(); removeFixed(fixed) }
-        }
-        try stageFixed(fixed)
-        guard layout == previous, failedEnvironment == nil else { throw ReaderSurfaceError.invalidBounds }
-        let session = UUID()
-        let previousScene = sceneID
-        sceneID = session
         do {
-            let paged = try container.showPaged(page: .init(identity: body.identity, controller: wrapped, readingInfo: body.readingInfo), configuration: configuration) { [weak self] paged in
-                paged.hasFixedSurface = proposed == .contentOnly
-                if proposed == .contentOnly, case .paged(.curl, _) = configuration.presentation {
-                    paged.fixedSurfaceBackground = fixed.background
+            return try installRenderer(from: previous, to: candidate, fixed: fixed) { session in
+                try container.showPaged(page: wrapped.wrappedPage, configuration: configuration) { [weak self] paged in
+                    paged.configureSurface(motion: proposed, background: fixed.background)
+                    self?.prepare(paged, session: session)
                 }
-                self?.prepare(paged, session: session)
             }
-            guard isActive, paged.isActive else { throw ReaderSurfaceError.inactive }
-            try installFixed(fixed)
-            installed = true
-            motion = proposed
-            if self.layout != candidate {
-                self.layout = candidate
-                layoutRevision &+= 1
-            }
-            applyFrames()
-            publishStatus(paged.readingStatus)
-            return paged
         } catch {
-            if !installed { sceneID = previousScene }
+            wrapped.detachContents()
             throw error
         }
     }
@@ -239,34 +216,17 @@ public final class ReaderSurfaceViewController: UIViewController {
                                anchor: ContinuousAnchor? = nil, fillPolicy: ContinuousFillPolicy = .standard) throws -> ContinuousReaderViewController {
         try checkMutation()
         guard motion == .contentOnly else { throw ReaderSurfaceError.unsupportedPresentation }
-        loadViewIfNeeded()
-        refreshLayout()
-        guard layout != nil else { throw ReaderSurfaceError.invalidBounds }
+        let previous = try installationLayout()
         operating = true
         defer { operating = false; scheduleLayoutNotification() }
         let fixed = try makeFixed(context: .init(), motion: motion)
-        let session = UUID()
-        var installed = false
-        defer { if !installed { removeFixed(fixed) } }
-        try stageFixed(fixed)
-        let previousScene = sceneID
-        sceneID = session
-        do {
-            let continuous = try container.showContinuous(window: window, provider: provider, anchor: anchor, fillPolicy: fillPolicy) { [weak self] continuous in
-                continuous.loadViewIfNeeded()
-                continuous.view.backgroundColor = .clear
-                continuous.onReadingStatus = { [weak self] status in
-                    guard let self, self.sceneID == session else { return }
-                    self.publishStatus(status)
-                }
+        return try installRenderer(from: previous, to: previous.continuousViewport, fixed: fixed) { session in
+            try container.showContinuous(window: window, provider: provider, anchor: anchor, fillPolicy: fillPolicy) { [weak self] reader in
+                reader.loadViewIfNeeded()
+                reader.view.backgroundColor = .clear
+                reader.onReadingStatus = self?.statusHandler(for: session)
             }
-            guard isActive, continuous.isActive else { throw ReaderSurfaceError.inactive }
-            try installFixed(fixed)
-            installed = true
-            applyFrames()
-            publishStatus(continuous.readingStatus)
-            return continuous
-        } catch { sceneID = previousScene; throw error }
+        }
     }
 
     /// - Parameters: page: 新正文页；expectedBinding: 请求开始时捕获的当前页绑定。
@@ -279,7 +239,7 @@ public final class ReaderSurfaceViewController: UIViewController {
         defer { operating = false }
         let wrapped = try wrap(page, layout: layout)
         do {
-            return try pagedReader.replaceCurrentPage(.init(identity: page.identity, controller: wrapped, readingInfo: page.readingInfo), expectedBinding: expectedBinding)
+            return try pagedReader.replaceCurrentPage(wrapped.wrappedPage, expectedBinding: expectedBinding)
         } catch { wrapped.detachContents(); throw error }
     }
 
@@ -294,7 +254,7 @@ public final class ReaderSurfaceViewController: UIViewController {
         defer { operating = false }
         let wrapped = try wrap(page, layout: layout)
         do {
-            return try pagedReader.submitCurrentPage(.init(identity: page.identity, controller: wrapped, readingInfo: page.readingInfo), expectedBinding: expectedBinding) { outcome in
+            return try pagedReader.submitCurrentPage(wrapped.wrappedPage, expectedBinding: expectedBinding) { outcome in
                 if case .installed = outcome { } else { wrapped.detachContents() }
                 completion(outcome)
             }
@@ -392,7 +352,8 @@ private extension ReaderSurfaceViewController {
             guard adaptive.pageLayout == .single else { throw ReaderSurfaceError.unsupportedPresentation }
             reading = adaptive.contentFrame
         } else { reading = environment.bounds }
-        return try metrics.layout(in: environment.bounds, readingFrame: reading, motion: motion)
+        let geometry = try metrics.layout(in: environment.bounds, readingFrame: reading, motion: motion)
+        return continuousReader == nil ? geometry : geometry.continuousViewport
     }
 
     /// 收集当前环境，度量配置变化也会重新计算，不依赖环境值一定发生变化。
@@ -413,12 +374,12 @@ private extension ReaderSurfaceViewController {
             let previousLayout = layout
             container.setSuspended(true, reason: layoutSuspension)
             guard isActive else { return }
-            layout = result
-            layoutRevision &+= 1
+            recordLayout(result)
             if let previousLayout, previousLayout.bodyFrame.size != result.bodyFrame.size,
                previousLayout.rendererFrame.size == result.rendererFrame.size {
                 pagedReader?.invalidateEmbeddedContentLayout()
-            } else if pagedReader?.fixedSurfaceBackground != nil {
+            } else if previousLayout != nil {
+                // 即使正文尺寸没变，移动正文原点也会改变它在整页快照中的位置。
                 pagedReader?.clearPaperSnapshots()
             }
             applyFrames()
@@ -434,14 +395,17 @@ private extension ReaderSurfaceViewController {
         }
     }
 
+    /// 只有稳定几何或运动策略变化才递增版本，单纯换页不影响布局版本。
+    func recordLayout(_ next: ReaderSurfaceLayout) {
+        guard next != layout else { return }
+        layout = next
+        layoutRevision &+= 1
+    }
+
     /// 根据外壳几何统一设置固定层、renderer 视口和真实正文尺寸，绝不重复扣页眉页脚。
     func applyFrames() {
         guard let layout, isViewLoaded, container.isViewLoaded else { return }
-        fixedViews.background?.frame = layout.backgroundFrame
-        for (chrome, frame) in [(fixedViews.header, layout.headerFrame), (fixedViews.footer, layout.footerFrame)] {
-            chrome?.isHidden = frame == nil
-            if let frame { chrome?.frame = frame }
-        }
+        fixedViews.apply(layout)
         container.view.frame = layout.rendererFrame
         if let pagedReader {
             for child in pagedReader.children {
@@ -468,9 +432,42 @@ private extension ReaderSurfaceViewController {
         }
     }
 
-    /// - Parameter context: 首次页面上下文；返回位于外壳的固定视图。
+    // MARK: - 展示安装
+
+    func installationLayout() throws -> ReaderSurfaceLayout {
+        loadViewIfNeeded()
+        refreshLayout()
+        guard failedEnvironment == nil, let layout else { throw ReaderSurfaceError.invalidBounds }
+        return layout
+    }
+
+    /// 先隐藏挂载候选装饰，保留旧事务取消时可见的布局；安装成功才交接视口和状态。
+    func installRenderer<Reader: SurfaceRenderer>(from previous: ReaderSurfaceLayout, to candidate: ReaderSurfaceLayout,
+                                                  fixed: ReaderSurfaceDecorationViews, make: (UUID) throws -> Reader) throws -> Reader {
+        let previousScene = sceneID
+        let reader: Reader
+        do {
+            try stageFixed(fixed)
+            guard layout == previous, failedEnvironment == nil else { throw ReaderSurfaceError.invalidBounds }
+            let session = UUID()
+            sceneID = session
+            reader = try make(session)
+            guard isActive, reader.isActive else { throw ReaderSurfaceError.inactive }
+            try installFixed(fixed)
+        } catch {
+            sceneID = previousScene
+            removeFixed(fixed)
+            throw error
+        }
+        motion = candidate.motion
+        recordLayout(candidate)
+        applyFrames()
+        publishStatus(reader.readingStatus)
+        return reader
+    }
+
     func makeFixed(context: ReaderSurfaceContext, motion: ReaderSurfaceMotion) throws -> ReaderSurfaceDecorationViews {
-        let views = decorations.make(context: context, chrome: motion == .contentOnly, background: motion != .wholePage)
+        let views = decorations.make(context: context, chrome: motion.keepsChromeFixed, background: motion.keepsBackgroundFixed)
         guard isActive else { throw ReaderSurfaceError.inactive }
         try views.validate(excluding: viewIfLoaded)
         return views
@@ -488,8 +485,6 @@ private extension ReaderSurfaceViewController {
     /// renderer 切换前隐藏挂载候选固定层，任意插入回调失败不会替换旧 renderer。
     func stageFixed(_ newViews: ReaderSurfaceDecorationViews) throws {
         try newViews.validate(excluding: viewIfLoaded)
-        var finished = false
-        defer { if !finished { removeFixed(newViews) } }
         newViews.all.forEach { $0.isHidden = true }
         if let background = newViews.background { view.insertSubview(background, at: 0) }
         for chrome in [newViews.header, newViews.footer].compactMap({ $0 }) {
@@ -497,7 +492,6 @@ private extension ReaderSurfaceViewController {
             view.addSubview(chrome)
         }
         guard isActive, newViews.all.allSatisfy({ $0.superview === viewIfLoaded }) else { throw ReaderSurfaceError.invalidDecoration }
-        finished = true
     }
 
     /// - Parameter views: 只移除仍属于本外壳的视图，不影响同步回调中被其他宿主接管的内容。
@@ -515,7 +509,8 @@ private extension ReaderSurfaceViewController {
         guard body.controller !== container, body.controller !== pagedReader, body.controller !== continuousReader,
               body.controller.parent == nil else { throw ReaderSurfaceError.invalidController }
         let context = ReaderSurfaceContext(identity: body.identity, readingInfo: body.readingInfo)
-        let moving = decorations.make(context: context, chrome: layout.motion != .contentOnly, background: layout.motion == .wholePage)
+        let moving = decorations.make(context: context, chrome: !layout.motion.keepsChromeFixed,
+                                      background: !layout.motion.keepsBackgroundFixed)
         guard isActive else { throw ReaderSurfaceError.inactive }
         let wrapped = try ReaderSurfacePageViewController(body: body, decorations: moving, layout: layout, canvasColor: canvasColor)
         do {
@@ -523,6 +518,15 @@ private extension ReaderSurfaceViewController {
             guard isActive, wrapped.hasValidContent else { throw ReaderSurfaceError.inactive }
             return wrapped
         } catch { wrapped.detachContents(); throw error }
+    }
+
+    // MARK: - 展示回调
+
+    func statusHandler(for session: UUID) -> (ReaderStatus) -> Void {
+        { [weak self] status in
+            guard let self, self.sceneID == session else { return }
+            self.publishStatus(status)
+        }
     }
 
     /// - Parameters: paged: 候选分页容器；session: 避免旧 renderer 通知作用于新展示。
@@ -537,8 +541,7 @@ private extension ReaderSurfaceViewController {
             guard self.isActive, self.sceneID == session else { return .failed }
             guard case .page(let body) = availability else { return availability }
             do {
-                let wrapper = try self.wrap(body, layout: layout)
-                return .page(.init(identity: body.identity, controller: wrapper, readingInfo: body.readingInfo))
+                return .page(try self.wrap(body, layout: layout).wrappedPage)
             } catch { self.onContentError?(error); return .failed }
         }
         paged.onTransition = { [weak self, weak paged] event in
@@ -550,16 +553,13 @@ private extension ReaderSurfaceViewController {
             let previous = self.deliveringStatus
             self.deliveringStatus = true
             defer { self.deliveringStatus = previous }
-            if case .didCommit = event, self.motion == .contentOnly, let status = paged.readingStatus {
+            if case .didCommit = event, self.motion.keepsChromeFixed, let status = paged.readingStatus {
                 self.updateDecorations(status)
                 guard self.isActive, self.sceneID == session, self.pagedReader === paged else { return }
             }
             self.onTransition?(event)
         }
-        paged.onReadingStatus = { [weak self] status in
-            guard let self, self.sceneID == session else { return }
-            self.publishStatus(status)
-        }
+        paged.onReadingStatus = statusHandler(for: session)
         paged.onUnavailable = { [weak self] direction, availability in
             guard let self, self.sceneID == session else { return }
             let previous = self.deliveringStatus
@@ -605,4 +605,13 @@ private extension ReaderSurfaceViewController {
               headerFrame: source.headerFrame.map(transform), footerFrame: source.footerFrame.map(transform), motion: source.motion)
     }
 }
+
+@MainActor
+private protocol SurfaceRenderer: AnyObject {
+    var isActive: Bool { get }
+    var readingStatus: ReaderStatus? { get }
+}
+
+extension PagedReaderViewController: SurfaceRenderer {}
+extension ContinuousReaderViewController: SurfaceRenderer {}
 #endif
